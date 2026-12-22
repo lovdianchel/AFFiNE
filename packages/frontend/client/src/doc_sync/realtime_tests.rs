@@ -16,7 +16,7 @@ use crate::{
 };
 
 const URL: &str = "wss://app.affine.pro/socket";
-const DOC: &str = "doc-a";
+pub(super) const DOC: &str = "doc-a";
 
 #[derive(Default)]
 pub(super) struct Script {
@@ -25,14 +25,17 @@ pub(super) struct Script {
     texts: Vec<String>,
     pub(super) pushes: Vec<(u64, Vec<u8>, PushIntent)>,
     pub(super) loads: Vec<DocAddress>,
+    pub(super) diffs: usize,
     pub(super) subscriptions: std::collections::BTreeSet<DocAddress>,
     pub(super) releases: Vec<DocAddress>,
+    pub(super) deletes: Vec<DocAddress>,
     pub(super) events: Vec<PeerSyncEvent>,
+    pub(super) next_load_error: Option<RemoteError>,
 }
 
 /// A peer that opens on connect, fails on the text frame `bad`, and records the rest.
 #[derive(Clone, Default)]
-pub(super) struct ScriptedPeer(Arc<Mutex<Script>>);
+pub(crate) struct ScriptedPeer(Arc<Mutex<Script>>);
 
 impl ScriptedPeer {
     pub(super) fn with<T>(&self, f: impl FnOnce(&mut Script) -> T) -> T {
@@ -55,10 +58,11 @@ impl DocumentPeer for ScriptedPeer {
         self.with(|s| {
             s.subscriptions.insert(address.clone());
             s.loads.push(address);
-        });
-        Ok(())
+            s.next_load_error.take().map_or(Ok(()), Err)
+        })
     }
     fn diff(&mut self, address: DocAddress, _: Vec<u8>, now_ms: i64) -> RemoteResult<()> {
+        self.with(|s| s.diffs += 1);
         self.load(address, now_ms)
     }
     fn push(&mut self, update: PushUpdate, _: i64) -> RemoteResult<()> {
@@ -80,7 +84,8 @@ impl DocumentPeer for ScriptedPeer {
         });
         Ok(())
     }
-    fn delete(&mut self, _: DocAddress, _: i64) -> RemoteResult<()> {
+    fn delete(&mut self, address: DocAddress, _: i64) -> RemoteResult<()> {
+        self.with(|s| s.deletes.push(address));
         Ok(())
     }
     fn discard(&mut self, _: &DocAddress) {}
@@ -132,7 +137,7 @@ impl DocumentPeer for ScriptedPeer {
     }
 }
 
-fn connected() -> (WorkspaceSession, MemoryHostBridge, ScriptedPeer) {
+pub(super) fn connected() -> (WorkspaceSession, MemoryHostBridge, ScriptedPeer) {
     let mut host = MemoryHostBridge::new(HostKind::Native, "device");
     let mut session = WorkspaceSession::new(
         "ws-1",
@@ -155,7 +160,7 @@ fn connected() -> (WorkspaceSession, MemoryHostBridge, ScriptedPeer) {
 }
 
 /// Full states of one page after each typed paragraph: every state is a valid update.
-pub(super) fn typed_states(words: &[&str]) -> Vec<Vec<u8>> {
+pub(crate) fn typed_states(words: &[&str]) -> Vec<Vec<u8>> {
     let mut page = PageDocSession::new(DOC, 11).unwrap();
     page.add_block("page", BlockSpec::Page { title: DOC.into() }, None, None, 1)
         .unwrap();
@@ -195,7 +200,7 @@ fn commit(session: &mut WorkspaceSession, peer: &ScriptedPeer, seq: u64, now_ms:
     });
 }
 
-fn state_vector(update: &[u8]) -> Vec<u8> {
+pub(super) fn state_vector(update: &[u8]) -> Vec<u8> {
     y_octo::encode_state_vector_from_update_v1(update).unwrap()
 }
 
@@ -354,7 +359,7 @@ pub(super) fn catalog_root(page_count: usize, trash: Option<usize>) -> Vec<u8> {
     root.commit_tx().unwrap().unwrap().update
 }
 
-pub(super) fn catalog_session(
+pub(crate) fn catalog_session(
     page_count: usize,
     trash: Option<usize>,
 ) -> (WorkspaceSession, ScriptedPeer) {
@@ -380,7 +385,7 @@ pub(super) fn catalog_session(
     (session, peer)
 }
 
-pub(super) fn catalog_peer(session: &mut WorkspaceSession) -> ScriptedPeer {
+pub(crate) fn catalog_peer(session: &mut WorkspaceSession) -> ScriptedPeer {
     let peer = ScriptedPeer::default();
     peer.with(|s| s.ready = true);
     session.bind_document_peer(Box::new(peer.clone())).unwrap();
@@ -400,7 +405,7 @@ pub(super) fn catalog_inventory(
     session.process_sync_events(at).unwrap();
 }
 
-pub(super) fn catalog_system_ready(session: &mut WorkspaceSession) {
+pub(crate) fn catalog_system_ready(session: &mut WorkspaceSession) {
     session.doc_sync.on_doc_loaded("ws-1", 3);
     for id in session.managed_workspace_table_ids() {
         session.doc_sync.on_doc_not_found(&id, false);

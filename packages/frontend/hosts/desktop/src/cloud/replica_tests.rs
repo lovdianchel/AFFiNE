@@ -667,3 +667,90 @@ fn closing_a_visible_page_before_its_cold_load_finishes_releases_the_room() {
     host.0.close_all().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_replica_keeps_the_pages_of_every_window_open_and_ends_their_stored_reads_when_it_closes() {
+    use affine_client::{DEFAULT_MAX_OPEN_DOCS, StoredDocRead};
+    use affine_store::workspace_db::{PageIdSource, WorkspaceRootDoc};
+    use blocksuite_playground_doc::{schema::BlockSpec, session::PageDocSession};
+
+    let dir = fresh_dir("shown-pages");
+    let runtime = runtime();
+    let server = Arc::new(Server::default());
+    let alice = scope("alice");
+    let pages: Vec<String> = (0..DEFAULT_MAX_OPEN_DOCS + 5)
+        .map(|index| format!("page-{index}"))
+        .collect();
+    let mut root = WorkspaceRootDoc::new("ws", 42);
+    root.initialize_meta().unwrap();
+    for id in &pages {
+        root.create_page(PageIdSource::Explicit(id), id, NOW)
+            .unwrap();
+        let mut page = PageDocSession::new(id, 43).unwrap();
+        let spec = BlockSpec::Page { title: id.clone() };
+        page.add_block("page", spec, None, None, 1).unwrap();
+        server.seed_document(
+            id,
+            &page.encode_update_v1().unwrap(),
+            &page.encode_state_vector_v1().unwrap(),
+        );
+        server.inventory.lock().unwrap().insert(id.clone(), NOW);
+    }
+    server.seed_document(
+        "ws",
+        &root.encode_update_v1().unwrap(),
+        &root.encode_state_vector_v1().unwrap(),
+    );
+    server.inventory.lock().unwrap().insert("ws".into(), NOW);
+    let shared = shared(&dir, &runtime, &server);
+    let mut first = NativeCloudHost::new(shared.clone());
+    let mut second = NativeCloudHost::new(shared.clone());
+    resume(&mut first, "alice", "alice-token");
+    let workspace = block_on(first.open_workspace(&alice, "ws")).expect("open");
+    let is_open = |id: &str| workspace.session.lock().unwrap().is_doc_loaded(id);
+    let show = |windows: &mut [(&mut NativeCloudHost, &String)]| {
+        for _ in 0..12 {
+            for (window, id) in windows.iter_mut() {
+                let shown = Some((&alice, "ws", std::slice::from_ref(*id)));
+                assert!(
+                    window
+                        .tick_web_workspace(shown, &|_, _| true, NOW)
+                        .is_empty()
+                );
+            }
+            for replica in shared.replicas.borrow_mut().values_mut() {
+                replica.settle().expect("tick");
+            }
+            server.answer();
+        }
+    };
+    for id in &pages[1..] {
+        show(&mut [(&mut first, &pages[0]), (&mut second, id)]);
+        assert!(is_open(&pages[0]) && is_open(id), "{id} is not open");
+        let open = workspace.session.lock().unwrap().loaded_doc_count();
+        assert!(open <= DEFAULT_MAX_OPEN_DOCS, "{open} pages are open");
+    }
+    drop(first);
+    for id in &pages[1..] {
+        show(&mut [(&mut second, id)]);
+    }
+    assert!(!is_open(&pages[0]), "a closed window keeps no page open");
+
+    let lease = workspace
+        .session
+        .lock()
+        .unwrap()
+        .live_doc_reader()
+        .unwrap()
+        .lease();
+    let read = || {
+        let (answer, answered) = mpsc::channel();
+        lease.read(pages[0].clone(), move |read| answer.send(read).unwrap());
+        answered.recv().unwrap()
+    };
+    assert!(matches!(read(), StoredDocRead::Found(_)));
+    shared.close_all().expect("close");
+    assert!(matches!(read(), StoredDocRead::Unavailable(_)));
+    drop(lease);
+    std::fs::remove_dir_all(dir).expect("clean up");
+}

@@ -394,6 +394,8 @@ pub enum DatabaseCellEdit {
     RichText(String),
     /// Add or remove one option of a `multi-select` cell.
     ToggleOption(String),
+    /// Invert a `checkbox` cell.
+    ToggleCheckbox,
     /// Replace the cell value.
     Value(DatabaseCellSpec),
 }
@@ -442,22 +444,9 @@ pub fn edit_database_backlink_cell_with_snapshot(
     let (database, row_id) = (row.database_id.as_str(), row.row_id.as_str());
     let written = match edit {
         DatabaseCellEdit::RichText(text) => {
-            let decoded;
-            let snapshot = match snapshot {
-                Some(snapshot) => snapshot,
-                None => {
-                    decoded = page.read_page_snapshot()?;
-                    &decoded
-                }
-            };
-            let current = match snapshot.block(database).map(|node| &node.content) {
-                Some(BlockContent::Database(data)) => data
-                    .cell(row_id, column_id)
-                    .and_then(DatabaseCellValue::as_str)
-                    .map(str::to_owned),
-                _ => None,
-            };
-            let (start, delete, insert) = utf16_splice(current.as_deref().unwrap_or(""), &text);
+            let current = current_cell(page, snapshot, row, column_id)?;
+            let current = current.as_ref().and_then(DatabaseCellValue::as_str);
+            let (start, delete, insert) = utf16_splice(current.unwrap_or(""), &text);
             if delete == 0 && insert.is_empty() {
                 return Ok(false);
             }
@@ -471,11 +460,39 @@ pub fn edit_database_backlink_cell_with_snapshot(
         DatabaseCellEdit::ToggleOption(option) => {
             page.toggle_database_multi_select_option(database, row_id, column_id, &option, now_ms)?
         }
+        DatabaseCellEdit::ToggleCheckbox => {
+            let current = current_cell(page, snapshot, row, column_id)?;
+            let checked = current.is_some_and(|value| value.as_bool() == Some(true));
+            let value = DatabaseCellSpec::Bool(!checked);
+            page.set_database_cell_value(database, row_id, column_id, value, now_ms)?
+        }
         DatabaseCellEdit::Value(value) => {
             page.set_database_cell_value(database, row_id, column_id, value, now_ms)?
         }
     };
     Ok(written.is_some())
+}
+
+/// The value of the cell in `snapshot`, or else in `page`.
+fn current_cell(
+    page: &PageDocSession,
+    snapshot: Option<&PageSnapshot>,
+    row: &DatabaseBacklinkRow,
+    column_id: &str,
+) -> DocResult<Option<DatabaseCellValue>> {
+    let decoded;
+    let snapshot = match snapshot {
+        Some(snapshot) => snapshot,
+        None => {
+            decoded = page.read_page_snapshot()?;
+            &decoded
+        }
+    };
+    let block = snapshot.block(&row.database_id);
+    Ok(match block.map(|node| &node.content) {
+        Some(BlockContent::Database(data)) => data.cell(&row.row_id, column_id).cloned(),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

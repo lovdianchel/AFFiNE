@@ -501,6 +501,13 @@ impl AndroidEditorRuntime {
             .map_or(-1, |n| n.min(i64::MAX as usize) as i64)
     }
 
+    /// Whether a commit or a page load of the mounted workspace runs.
+    #[cfg(feature = "host-jni")]
+    pub(crate) fn has_pending_shell_work(&mut self) -> bool {
+        self.with_shell_sync(|sync, s, _, _| sync.has_pending_work(s))
+            .unwrap_or(false)
+    }
+
     /// Free the block search index of the shown workspace. Returns `false` when no workspace
     /// is mounted.
     pub(crate) fn release_shell_memory(&mut self) -> bool {
@@ -728,7 +735,50 @@ mod tests {
         let _ = rt.render_frame();
     }
 
+    /// Whether the editor shows the page of the route and the mounted session holds that page.
+    fn page_is_ready(rt: &AndroidEditorRuntime) -> bool {
+        rt.app.update(|cx| {
+            let Some(id) = rt
+                .root
+                .editor(cx)
+                .and_then(|editor| editor.read(cx).active_doc_id().map(str::to_owned))
+            else {
+                return false;
+            };
+            rt.root.shell().is_none_or(|shell| {
+                shell
+                    .read_with(cx, |s, _| {
+                        s.workspace_bridge()
+                            .is_none_or(|bridge| bridge.session().is_doc_loaded(&id))
+                    })
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    /// Run the shell until the shown page has its stored content, then focus its text.
     fn focus_page_text(rt: &mut AndroidEditorRuntime) {
+        /// Far more frames than a load on a busy machine takes.
+        const MAX_FRAMES: usize = 200_000;
+        let ready = (0..MAX_FRAMES).any(|_| {
+            page_is_ready(rt) || {
+                let _ = rt.drain_tasks();
+                let _ = rt.render_frame();
+                std::thread::yield_now();
+                false
+            }
+        });
+        if !ready {
+            let state = rt.app.update(|cx| {
+                let editor = rt.root.editor(cx);
+                let shown = editor.and_then(|e| e.read(cx).active_doc_id().map(str::to_owned));
+                let shell = rt.root.shell().map(|shell| {
+                    shell.read_with(cx, |shell, _| format!("{:?}", shell.state.route))
+                });
+                format!("editor page {shown:?}, shell route {shell:?}")
+            });
+            panic!("the page is not ready after {MAX_FRAMES} frames: {state}");
+        }
         let _ = rt.app.update(|cx| {
             rt.view()
                 .update(cx, |v, w, cx| v.focus_first_text_block(w, cx))
@@ -906,6 +956,14 @@ mod tests {
         focus_page_text(rt);
         rt.commit_text_utf16(&units(text), 1);
         back_to_home(rt);
+    }
+
+    /// Commit the edits of the shown workspace. A tick that a page load started can commit them
+    /// first, and then this flush writes no row. A failed write is negative.
+    fn commit_pages(rt: &mut AndroidEditorRuntime) {
+        let rows = rt.flush_shell_workspace();
+        assert!(rows >= 0, "the flush failed: {rows}");
+        assert_eq!(rt.flush_shell_workspace(), 0, "nothing stays pending");
     }
 
     /// Open the first page of Home and return its text.
@@ -1095,7 +1153,7 @@ mod tests {
             ));
             back_to_home(&mut rt);
         }
-        assert!(rt.flush_shell_workspace() > 0);
+        commit_pages(&mut rt);
         drop(rt);
         for pass in 0..2 {
             let mut rt = open();
@@ -1117,7 +1175,7 @@ mod tests {
                 back_to_home(&mut rt);
             }
             if pass == 0 {
-                assert!(rt.flush_shell_workspace() > 0);
+                commit_pages(&mut rt);
             }
         }
     }
@@ -1139,7 +1197,7 @@ mod tests {
         create_empty_stores(&files.0, &["missing"]);
         assert!(mount(&mut rt, &files.0, &["missing"], 2));
         write_page(&mut rt, 1, "Recovered");
-        assert!(rt.flush_shell_workspace() > 0);
+        commit_pages(&mut rt);
     }
 
     #[test]
@@ -1217,8 +1275,7 @@ mod tests {
         });
         assert_eq!(a_cached, 0, "the switch frees the pages of A");
         write_page(&mut writer, 2, "Durable B");
-        assert!(writer.flush_shell_workspace() > 0, "flush commits page B");
-        assert_eq!(writer.flush_shell_workspace(), 0, "nothing stays pending");
+        commit_pages(&mut writer);
         drop(writer);
 
         // A restart mounts B, the workspace of the last session, and decodes no page.
@@ -1348,7 +1405,7 @@ mod tests {
         assert!(mount(&mut writer, &base, &["ws-link"], 10));
         let _ = writer.render_frame();
         write_page(&mut writer, 1, "Linked page");
-        assert!(writer.flush_shell_workspace() > 0);
+        commit_pages(&mut writer);
         let doc_id = with_shell(&mut writer, |s| {
             s.state.active_workspace().docs()[0].id.clone()
         });
@@ -1516,7 +1573,7 @@ mod tests {
         with_shell(&mut writer, |s| s.state.select_workspace(1, 20.0));
         writer.sync_shell_workspace();
         write_page(&mut writer, 1, "Legacy-only server page");
-        assert!(writer.flush_shell_workspace() > 0);
+        commit_pages(&mut writer);
         let doc_id = with_shell(&mut writer, |s| {
             s.state.active_workspace().docs()[0].id.clone()
         });
@@ -1777,7 +1834,7 @@ mod tests {
         let mut writer = new_shell();
         assert!(mount(&mut writer, &base, &["ws-local"], 10));
         write_page(&mut writer, 1, "Page after local bootstrap retry");
-        assert!(writer.flush_shell_workspace() > 0);
+        commit_pages(&mut writer);
         let doc_id = with_shell(&mut writer, |s| {
             s.state.active_workspace().docs()[0].id.clone()
         });
@@ -1993,7 +2050,7 @@ mod tests {
             with_shell(&mut writer, |s| s.state.select_workspace(1, 20.0));
             writer.sync_shell_workspace();
             write_page(&mut writer, 1, "Saved cloud page");
-            assert!(writer.flush_shell_workspace() > 0);
+            commit_pages(&mut writer);
             let doc_id = with_shell(&mut writer, |s| {
                 s.state.active_workspace().docs()[0].id.clone()
             });
@@ -2034,7 +2091,7 @@ mod tests {
             let mut writer = new_shell();
             assert!(mount(&mut writer, &base, &["ws-local"], 10));
             write_page(&mut writer, 2, "Second local page");
-            assert!(writer.flush_shell_workspace() > 0);
+            commit_pages(&mut writer);
             with_shell(&mut writer, |s| {
                 s.state.active_workspace().docs()[0].id.clone()
             })
@@ -2371,10 +2428,7 @@ mod tests {
         rt.sync_shell_workspace();
         assert_eq!(mounted_id(&rt).as_deref(), Some("cloud-notebook"));
         write_page(&mut rt, 1, "Cloud page");
-        assert!(
-            rt.flush_shell_workspace() > 0,
-            "the cloud page reaches SQLite"
-        );
+        commit_pages(&mut rt);
         drop(rt);
         // Two restarts before the catalog arrives show the local workspace and keep the choice.
         for now_ms in [30, 40] {

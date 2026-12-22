@@ -333,6 +333,10 @@ impl DesktopDocStore {
                 .map_err(|e| format!("failed to read SQLite doc `{doc_id}`: {e}"))?;
             return self.hydrate_doc(doc_id, bytes);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(result) = self.open_stored_doc(doc_id) {
+            return result;
+        }
         let now = self.writer_now();
         if let Some(result) = self.with_session(now, |session| Ok(session.doc_update_v1(doc_id))) {
             let bytes =
@@ -368,23 +372,28 @@ impl DesktopDocStore {
         let Some(entry) = self.docs.get_mut(doc_id) else {
             return Ok(false);
         };
-        let Some(bytes) = bytes else {
-            entry.hydration = DocHydrationState::DocumentLoading;
+        let Some(bytes) = bytes.filter(|bytes| !bytes.is_empty() && bytes != &[0, 0]) else {
+            if !entry.is_hydrated() {
+                entry.hydration = DocHydrationState::DocumentLoading;
+            }
             return Err(format!("DocumentLoading: `{doc_id}` has no local data"));
         };
         let session = entry
             .ensure_session()
             .map_err(|e| format!("failed to initialize session for `{doc_id}`: {e}"))?;
-        if !bytes.is_empty() && bytes.as_slice() != [0, 0] {
-            session
-                .apply_remote_update_v1(&bytes)
-                .map_err(|e| format!("failed to apply CRDT update for `{doc_id}`: {e}"))?;
-            adopt_client_if_required(session);
-        }
+        session
+            .apply_remote_update_v1(&bytes)
+            .map_err(|e| format!("failed to apply CRDT update for `{doc_id}`: {e}"))?;
+        adopt_client_if_required(session);
         let snap = session
             .read_page_snapshot_arc()
             .map_err(|e| format!("failed to read page snapshot for `{doc_id}`: {e}"))?;
         let rev = session.revision();
+        // A page without a root is not complete yet: an editor would show it as an empty page.
+        if snap.root.is_none() && !entry.is_hydrated() {
+            entry.hydration = DocHydrationState::DocumentLoading;
+            return Err(format!("DocumentLoading: `{doc_id}` has no page root"));
+        }
         populate_note_and_surface_ids(entry, &snap);
         let mut summary_filled = false;
         if entry.meta.summary.is_empty() {
@@ -1635,33 +1644,33 @@ mod tests {
 
         let cases = [
             Case {
-                name: "empty_bytes",
+                name: "empty_bytes_mark_document_loading",
                 initial_summary: "",
                 trashed: false,
                 bytes: Some(Vec::new()),
-                expect_ok: true,
+                expect_ok: false,
                 expect_meta_delta: 0,
                 expect_summary: "",
                 expect_refs: &[],
                 expect_backlink: false,
-                expect_hydrated: true,
-                expect_loading: false,
-                expect_link_update: true,
+                expect_hydrated: false,
+                expect_loading: true,
+                expect_link_update: false,
                 expect_paragraph: None,
             },
             Case {
-                name: "empty_yjs_frame",
+                name: "empty_yjs_frame_marks_document_loading",
                 initial_summary: "",
                 trashed: false,
                 bytes: Some(vec![0, 0]),
-                expect_ok: true,
+                expect_ok: false,
                 expect_meta_delta: 0,
                 expect_summary: "",
                 expect_refs: &[],
                 expect_backlink: false,
-                expect_hydrated: true,
-                expect_loading: false,
-                expect_link_update: true,
+                expect_hydrated: false,
+                expect_loading: true,
+                expect_link_update: false,
                 expect_paragraph: None,
             },
             Case {
@@ -1752,18 +1761,18 @@ mod tests {
                 expect_paragraph: Some("New body"),
             },
             Case {
-                name: "trashed_empty_page",
+                name: "trashed_page_without_content_stays_loading",
                 initial_summary: "",
                 trashed: true,
                 bytes: Some(vec![0, 0]),
-                expect_ok: true,
+                expect_ok: false,
                 expect_meta_delta: 0,
                 expect_summary: "",
                 expect_refs: &[],
                 expect_backlink: false,
-                expect_hydrated: true,
-                expect_loading: false,
-                expect_link_update: true,
+                expect_hydrated: false,
+                expect_loading: true,
+                expect_link_update: false,
                 expect_paragraph: None,
             },
             Case {

@@ -21,7 +21,10 @@ use affine_store::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) use backup::BlobCheckBlocked;
+pub(crate) use backup::StoredCopy;
 pub use backup::WorkspaceBackup;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use backup::{StoredCopyRead, WorkspaceExport};
 pub use backup_archive::{
     ArchiveFuture, ArchivedWorkspace, RestoredWorkspace, WorkspaceArchivePort,
     WorkspaceArchiveSnapshot,
@@ -749,6 +752,10 @@ mod reorder;
 #[cfg(test)]
 pub(crate) use navigation::tests::LocalUpdates;
 mod skeleton;
+#[cfg(not(target_family = "wasm"))]
+mod stored_reads;
 mod template;
+#[cfg(not(target_family = "wasm"))]
+mod unload;
 mod views;
 mod writer;

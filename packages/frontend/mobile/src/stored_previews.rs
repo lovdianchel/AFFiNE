@@ -201,17 +201,9 @@ impl MobileShellView {
                                     _ => None,
                                 })
                                 .collect();
-                        let to_hydrate: Vec<String> = missing_cloud_docs
-                            .into_iter()
-                            .filter(|doc_id| expanded.contains(doc_id))
-                            .collect();
-                        if !to_hydrate.is_empty() {
-                            let hydrate_now_ms = shell
-                                .connection
-                                .as_ref()
-                                .map_or(now_ms as i64, |c| (c.now_ms)());
-                            for doc_id in to_hydrate {
-                                let _ = shell.hydrate_connected_doc(&doc_id, hydrate_now_ms);
+                        for doc_id in missing_cloud_docs {
+                            if expanded.contains(&doc_id) {
+                                shell.request_connected_page(&doc_id);
                             }
                         }
                     }

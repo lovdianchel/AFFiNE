@@ -2,24 +2,23 @@
 
 #[cfg(feature = "cloud-sync")]
 use affine_store::{
-    PeerOperation, PeerSyncEvent, PeerSyncState, PushIntent,
+    PeerFailureReason, PeerOperation, PeerSyncEvent, PeerSyncState, PushIntent,
     workspace_db::{PendingDocUpdate, TableDocId},
 };
 #[cfg(feature = "cloud-sync")]
 use blocksuite_playground_doc::session::PageDocSession;
 
 #[cfg(feature = "cloud-sync")]
-use super::parse_table_doc_id;
+use super::{LoadRepair, parse_table_doc_id};
 #[cfg(feature = "cloud-sync")]
-use crate::{ClientError, ClientResult, session::WorkspaceSession, session_ops::RowStamp};
+use crate::{
+    ClientError, ClientResult,
+    session::WorkspaceSession,
+    session_ops::{RowStamp, page_apply_error},
+};
 
 pub(crate) fn is_non_empty_update(bin: &[u8]) -> bool {
     !bin.is_empty() && bin != [0, 0]
-}
-
-#[cfg(feature = "cloud-sync")]
-fn is_usable_state_vector(sv: &[u8]) -> bool {
-    !sv.is_empty() && sv != [0, 0]
 }
 
 #[cfg(feature = "cloud-sync")]
@@ -38,6 +37,7 @@ impl WorkspaceSession {
             || self.doc_sync.is_permanently_deleted(doc_id)
             || self.doc_sync.is_synced(doc_id)
             || self.doc_sync.is_load_in_flight(doc_id)
+            || self.doc_sync.is_load_repair_spent(doc_id)
             || (self.doc_sync.is_missing_on_server(doc_id)
                 && !self.doc_sync.has_pending_push(doc_id))
         {
@@ -60,29 +60,15 @@ impl WorkspaceSession {
         let Ok(can_dispatch) = self.doc_sync.begin_remote_load(doc_id) else {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         };
+        if self.doc_sync.is_load_repair_spent(doc_id) && can_dispatch {
+            return Err(ClientError::Store(format!(
+                "the server sent no valid content of `{doc_id}`"
+            )));
+        }
         if can_dispatch {
             self.dispatch_incremental_load(doc_id, now_ms);
         }
         Err(ClientError::DocumentLoading(doc_id.to_string()))
-    }
-
-    /// Start reconciliation for the Web replica documents that still need a receipt.
-    pub fn poll_web_reconciliation<'a>(
-        &mut self,
-        dirty: impl IntoIterator<Item = &'a str>,
-        now_ms: i64,
-    ) {
-        if !self.web_replica || !self.is_sync_ready() {
-            return;
-        }
-        for doc_id in dirty {
-            if self.doc_sync.needs_reconcile_push(doc_id)
-                && !self.doc_sync.is_load_in_flight(doc_id)
-                && self.has_local_state(doc_id)
-            {
-                self.dispatch_incremental_load(doc_id, now_ms);
-            }
-        }
     }
 
     pub(crate) fn poll_invalidation_repair(&mut self, now_ms: i64) {
@@ -224,29 +210,50 @@ impl WorkspaceSession {
                         .and_then(|address| self.local_peer_id(address));
                     if matches!(operation, PeerOperation::Load | PeerOperation::Subscribe)
                         && let Some(id) = &id
-                        && (*operation == PeerOperation::Load
-                            || !self.doc_sync.catalog.permission_blocked.contains(id))
-                        && self.catalog_terminal(id, None, Some(reason), now_ms)
                     {
-                        continue;
+                        self.doc_sync.on_load_failed(id, reason, now_ms);
+                        if (*operation == PeerOperation::Load
+                            || !self.doc_sync.catalog.permission_blocked.contains(id))
+                            && self.catalog_terminal(id, None, Some(reason), now_ms)
+                        {
+                            continue;
+                        }
                     }
+                    // An adapter reports an answer that it cannot decode as a failed load. Such
+                    // an answer to a diff gets the same one full load as other bad answers.
+                    let damaged = id.as_deref().filter(|id| {
+                        *operation == PeerOperation::Load
+                            && *reason == PeerFailureReason::Protocol
+                            && self.doc_sync.is_load_in_flight(id)
+                    });
+                    let repair = damaged.is_some_and(|id| {
+                        !self.doc_sync.is_load_repair_spent(id)
+                            && self.local_state_vector_for_doc(id).is_some()
+                    });
                     self.handle_request_failed(*operation, id.as_deref(), reason, now_ms);
+                    if let Some(id) = damaged {
+                        self.doc_sync.take_load_repair(id);
+                        if repair {
+                            self.trigger_reconcile_after_remote_error(id, now_ms);
+                        } else {
+                            self.doc_sync.spend_due_load_repair(id);
+                        }
+                    }
                     Ok(())
                 }
                 PeerSyncEvent::PermissionRevoked { address } => {
                     if address.is_none() || self.catalog_permission_revoked() {
                         self.catalog_end_connection(Some(true));
                     }
-                    if self.is_sync_ready() {
-                        if let Some(id) = address
-                            .as_ref()
-                            .and_then(|address| self.local_peer_id(address))
-                        {
-                            self.catalog_revoke_document(&id);
-                            self.doc_sync.on_doc_permission_revoked(&id);
-                            self.unopened_unpushed_docs.remove(&id);
-                        }
-                    } else {
+                    // The connection can be gone already when the event comes.
+                    if let Some(id) = address
+                        .as_ref()
+                        .and_then(|address| self.local_peer_id(address))
+                    {
+                        self.catalog_revoke_document(&id);
+                        self.unopened_unpushed_docs.remove(&id);
+                    }
+                    if !self.is_sync_ready() {
                         self.doc_sync.on_disconnected();
                     }
                     Ok(())
@@ -258,8 +265,15 @@ impl WorkspaceSession {
                     self.doc_sync.on_disconnected();
                     Ok(())
                 }
+                PeerSyncEvent::Unsubscribed { addresses } => {
+                    for address in addresses {
+                        if let Some(id) = self.local_peer_id(address) {
+                            self.doc_sync.on_unsubscribed(&id);
+                        }
+                    }
+                    Ok(())
+                }
                 PeerSyncEvent::Subscribed { .. }
-                | PeerSyncEvent::Unsubscribed { .. }
                 | PeerSyncEvent::AwarenessRequested { .. }
                 | PeerSyncEvent::Awareness { .. } => Ok(()),
             };
@@ -274,6 +288,7 @@ impl WorkspaceSession {
         }
         // A receipt lets the updates that waited for it go out in the same flush.
         self.release_held_pushes(now_ms);
+        self.poll_limited_loads(now_ms);
         let catalog = self.poll_catalog(now_ms);
         if let Some(err) = first_err {
             return Err(err);
@@ -282,15 +297,20 @@ impl WorkspaceSession {
         Ok(events)
     }
 
-    fn handle_joined(&mut self, now_ms: i64) {
+    pub(super) fn dispatch_pending_deletes(&mut self, now_ms: i64, retry_failed: bool) {
         for doc_id in self.doc_sync.pending_delete_doc_ids_to_dispatch() {
-            if let Some(address) = self.doc_address(&doc_id)
+            if (retry_failed || !self.doc_sync.progress_write_failed(&doc_id))
+                && let Some(address) = self.doc_address(&doc_id)
                 && let Some(peer) = &mut self.sync
                 && peer.delete(address, now_ms).is_ok()
             {
                 self.doc_sync.mark_delete_in_flight(&doc_id);
             }
         }
+    }
+
+    fn handle_joined(&mut self, now_ms: i64) {
+        self.dispatch_pending_deletes(now_ms, true);
         let root_id = self.space_id.clone();
         if !self.doc_sync.is_load_in_flight(&root_id) {
             self.dispatch_incremental_load(&root_id, now_ms);
@@ -327,7 +347,17 @@ impl WorkspaceSession {
     }
 
     pub(super) fn send_foreground_load(&mut self, doc_id: &str, now_ms: i64) -> Option<bool> {
-        let state_vector = self.local_state_vector_for_doc(doc_id);
+        if self.doc_sync.is_load_blocked(doc_id, now_ms) {
+            if doc_id == self.space_id {
+                self.doc_sync.retry_after_limit(doc_id);
+            }
+            return None;
+        }
+        let state_vector = match self.doc_sync.entry(doc_id).map(|e| e.load_repair) {
+            Some(LoadRepair::Spent) => return None,
+            Some(LoadRepair::Due) => None,
+            _ => self.local_state_vector_for_doc(doc_id),
+        };
         let full = state_vector.is_none();
         if let Some(address) = self.doc_address(doc_id)
             && let Some(peer) = &mut self.sync
@@ -336,8 +366,12 @@ impl WorkspaceSession {
                 Some(vector) => peer.diff(address, vector, now_ms),
                 None => peer.load(address, now_ms),
             };
+            if let Err(crate::remote::RemoteError::RateLimited { retry_after_ms }) = &request {
+                self.doc_sync.limit_load(doc_id, *retry_after_ms, now_ms);
+            }
             if request.is_ok() {
                 self.doc_sync.mark_load_in_flight(doc_id);
+                self.doc_sync.spend_due_load_repair(doc_id);
                 return Some(full);
             } else if doc_id == self.space_id {
                 self.doc_sync.mark_load_failed(doc_id);
@@ -372,7 +406,7 @@ impl WorkspaceSession {
         }
     }
 
-    fn local_state_vector_for_doc(&self, doc_id: &str) -> Option<Vec<u8>> {
+    pub(super) fn local_state_vector_for_doc(&self, doc_id: &str) -> Option<Vec<u8>> {
         match self.classify_doc(doc_id) {
             ManagedDocKind::Root => self
                 .directory
@@ -460,7 +494,9 @@ impl WorkspaceSession {
         now_ms: i64,
     ) -> ClientResult<()> {
         if should_reconcile {
-            if !is_usable_state_vector(remote_sv) {
+            // An encoded empty vector (`[0]`) says that the server holds nothing. Here the answer
+            // has none. The diff below decodes the vector, so damaged bytes are an error.
+            if !is_non_empty_update(remote_sv) {
                 self.doc_sync.clear_reconcile_push(doc_id);
                 return Ok(());
             }
@@ -499,7 +535,23 @@ impl WorkspaceSession {
         timestamp: i64,
         now_ms: i64,
     ) -> ClientResult<()> {
+        // A revoked permission or a delete ended the request, so its late answer asks nothing.
+        let requested = self.doc_sync.is_load_in_flight(doc_id);
         let res = self.apply_doc_loaded(doc_id, missing, state, timestamp, now_ms);
+        // An answer that stopped at the step budget goes on from the part that it applied. Any
+        // other bad answer gets one full load.
+        let unfinished = matches!(res, Err(ClientError::UpdateUnfinished(_)));
+        if res.is_ok() || unfinished {
+            self.doc_sync.allow_load_repair(doc_id);
+        }
+        if res.is_err() {
+            if !requested || !(unfinished || self.doc_sync.take_load_repair(doc_id)) {
+                self.doc_sync.on_remote_apply_failed(doc_id);
+                self.doc_sync.take_stale_reload_needed(doc_id);
+                return res;
+            }
+            self.trigger_reconcile_after_remote_error(doc_id, now_ms);
+        }
         if res.is_err() && doc_id == self.space_id {
             self.doc_sync.mark_load_failed(doc_id);
         }
@@ -547,7 +599,6 @@ impl WorkspaceSession {
                     if should_reconcile {
                         self.reconcile_loaded_doc(doc_id, state, true, false, now_ms)?;
                     }
-                    self.trigger_reconcile_after_remote_error(doc_id, now_ms);
                     return Err(err);
                 }
                 return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
@@ -565,7 +616,6 @@ impl WorkspaceSession {
                     if should_reconcile {
                         self.reconcile_loaded_doc(doc_id, state, true, false, now_ms)?;
                     }
-                    self.trigger_reconcile_after_remote_error(doc_id, now_ms);
                     return Err(err);
                 }
                 return self.reconcile_loaded_doc(doc_id, state, should_reconcile, applied, now_ms);
@@ -597,7 +647,6 @@ impl WorkspaceSession {
                         if should_reconcile {
                             self.reconcile_loaded_doc(doc_id, state, true, false, now_ms)?;
                         }
-                        self.trigger_reconcile_after_remote_error(doc_id, now_ms);
                         return Err(err);
                     }
                     return self.reconcile_loaded_doc(
@@ -617,48 +666,21 @@ impl WorkspaceSession {
                 .map_err(|e| ClientError::Store(e.to_string()))?;
             let mut first_err: Option<ClientError> = None;
             let mut has_committed_state = false;
-            match page.apply_remote_update_v1_with_budget(missing, budget) {
-                Ok(applied) => {
-                    crate::session::rotate_page_client_if_required(&mut page)?;
-                    self.push_stamped_persist_update(
-                        PendingDocUpdate {
-                            doc_id: doc_id.to_string(),
-                            update: missing.to_vec(),
-                        },
-                        RowStamp::remote(Some(now_ms)),
-                    );
-                    for cleanup in applied.outbound_updates {
-                        self.persist_and_broadcast_cleanup_update(doc_id, cleanup, now_ms);
-                    }
-                    has_committed_state = true;
-                }
-                Err(err) => {
-                    let partial = page.drain_unclaimed_commits();
-                    if !partial.commits.is_empty() {
-                        let _ = crate::session::rotate_page_client_if_required(&mut page);
-                        self.persist_and_broadcast_commits(doc_id, &partial.commits, now_ms);
-                        has_committed_state = true;
-                    }
-                    first_err = Some(ClientError::Store(err.to_string()));
-                }
-            }
-            for delta in staged_deltas {
-                if !is_non_empty_update(&delta) {
+            for update in std::iter::once(missing.to_vec()).chain(staged_deltas) {
+                if !is_non_empty_update(&update) {
                     continue;
                 }
-                match page.apply_remote_update_v1_with_budget(&delta, budget) {
+                match page.apply_remote_update_v1_with_budget(&update, budget) {
                     Ok(applied) => {
                         if let Err(err) = crate::session::rotate_page_client_if_required(&mut page)
                         {
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
+                            first_err.get_or_insert(err);
                             continue;
                         }
                         self.push_stamped_persist_update(
                             PendingDocUpdate {
                                 doc_id: doc_id.to_string(),
-                                update: delta,
+                                update,
                             },
                             RowStamp::remote(Some(now_ms)),
                         );
@@ -669,22 +691,21 @@ impl WorkspaceSession {
                     }
                     Err(err) => {
                         let partial = page.drain_unclaimed_commits();
+                        first_err.get_or_insert(page_apply_error(&err, &partial.commits));
                         if !partial.commits.is_empty() {
                             let _ = crate::session::rotate_page_client_if_required(&mut page);
                             self.persist_and_broadcast_commits(doc_id, &partial.commits, now_ms);
                             has_committed_state = true;
                         }
-                        if first_err.is_none() {
-                            first_err = Some(ClientError::Store(err.to_string()));
-                        }
                     }
                 }
             }
             if has_committed_state {
-                self.register_loaded_doc(doc_id, page);
+                if let Err(err) = self.install_loaded_doc(doc_id, page) {
+                    first_err.get_or_insert(err);
+                }
             }
             if let Some(err) = first_err {
-                self.trigger_reconcile_after_remote_error(doc_id, now_ms);
                 return Err(err);
             }
             self.doc_sync.mark_synced_with_remote_if_clean(doc_id);
@@ -752,7 +773,13 @@ impl WorkspaceSession {
             }
         }
         if let Some(err) = first_err {
-            self.trigger_reconcile_after_remote_error(doc_id, now_ms);
+            if self.doc_sync.is_load_repair_spent(doc_id)
+                && !self.doc_sync.is_load_in_flight(doc_id)
+            {
+                self.doc_sync.on_remote_apply_failed(doc_id);
+            } else {
+                self.trigger_reconcile_after_remote_error(doc_id, now_ms);
+            }
             return Err(err);
         }
         self.doc_sync.record_remote_timestamp(doc_id, timestamp);

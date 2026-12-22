@@ -22,6 +22,9 @@ use crate::views::page_doc_info_row::{PAGE_INFO_ROW_ID, clip_info_row_a11y, inse
 
 /// ID prefix of the nodes of the document blocks.
 const BLOCK_PREFIX: &str = "mobile.page.block.";
+
+/// Node of the body of a page without blocks.
+const BODY_ID: &str = "mobile.page.block.body";
 /// Estimated space below the viewport whose blocks the tree keeps when no editor measures them.
 const ESTIMATE_PREFETCH: f32 = 360.0;
 /// Estimated distance from the top of the title to the top of the first block.
@@ -31,9 +34,9 @@ const ESTIMATE_ROW: f32 = 72.0;
 /// Estimated block height.
 const ESTIMATE_HEIGHT: f32 = 60.0;
 
-/// Insert the page header, the title, and the document blocks. With `defer_blocks`, a live
-/// editor shows the document in Page mode, and [`measure_page_content`] adds the blocks that it
-/// paints in this frame.
+/// Insert the page header, the title, and the document blocks. With `defer_blocks`, either no
+/// editor shows the document, or a live editor shows it in Page mode and
+/// [`measure_page_content`] adds the blocks that it paints in this frame.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_page_a11y_nodes(
     state: &MobileAppState,
@@ -287,47 +290,36 @@ pub(super) fn insert_page_a11y_nodes(
     }
     if in_trash && writable {
         let scoped = crate::encode_scoped_doc_target(ws_id, doc_id);
-        let restore_id = format!("mobile.page.trash_restore_btn.{scoped}");
-        nodes.insert(
-            restore_id.clone(),
-            AccessibilityNode {
-                id: restore_id.clone(),
-                role: AccessibilityRole::Button,
-                name: Key::MobileShellRestoreDocLabel.t(locale).to_string(),
-                value: None,
-                state: AccessibilityState::default(),
-                focused: false,
-                bounds: AccessibilityBounds {
-                    x: content_left + 16.0,
-                    y: safe_top + 114.0,
-                    width: 72.0,
-                    height: 44.0,
+        for (button, key, x, width) in [
+            ("restore", Key::MobileShellRestoreDocLabel, 16.0, 72.0),
+            (
+                "delete",
+                Key::MobileShellDeletePermanentlyLabel,
+                96.0,
+                120.0,
+            ),
+        ] {
+            let id = format!("mobile.page.trash_{button}_btn.{scoped}");
+            nodes.insert(
+                id.clone(),
+                AccessibilityNode {
+                    id: id.clone(),
+                    role: AccessibilityRole::Button,
+                    name: key.t(locale).to_string(),
+                    value: None,
+                    state: AccessibilityState::default(),
+                    focused: false,
+                    bounds: AccessibilityBounds {
+                        x: content_left + x,
+                        y: safe_top + 114.0,
+                        width,
+                        height: 44.0,
+                    },
+                    children: Vec::new(),
                 },
-                children: Vec::new(),
-            },
-        );
-        main_children.push(restore_id);
-
-        let delete_id = format!("mobile.page.trash_delete_btn.{scoped}");
-        nodes.insert(
-            delete_id.clone(),
-            AccessibilityNode {
-                id: delete_id.clone(),
-                role: AccessibilityRole::Button,
-                name: Key::MobileShellDeletePermanentlyLabel.t(locale).to_string(),
-                value: None,
-                state: AccessibilityState::default(),
-                focused: false,
-                bounds: AccessibilityBounds {
-                    x: content_left + 96.0,
-                    y: safe_top + 114.0,
-                    width: 120.0,
-                    height: 44.0,
-                },
-                children: Vec::new(),
-            },
-        );
-        main_children.push(delete_id);
+            );
+            main_children.push(id);
+        }
     }
 
     let title_id = "mobile.page.title".to_string();
@@ -352,8 +344,11 @@ pub(super) fn insert_page_a11y_nodes(
     main_children.push(title_id);
     insert_info_a11y(state, doc_id, viewport_width, nodes, main_children);
 
+    if defer_blocks || is_content_unloaded(state, doc_id) {
+        return;
+    }
     if doc.blocks.is_empty() {
-        let body_id = "mobile.page.block.body".to_string();
+        let body_id = BODY_ID.to_string();
         nodes.insert(
             body_id.clone(),
             AccessibilityNode {
@@ -377,7 +372,7 @@ pub(super) fn insert_page_a11y_nodes(
             },
         );
         main_children.push(body_id);
-    } else if !defer_blocks {
+    } else {
         insert_estimated_blocks(
             &doc.blocks,
             locale,
@@ -392,6 +387,13 @@ pub(super) fn insert_page_a11y_nodes(
             main_children,
         );
     }
+}
+
+/// Whether the store of the shown workspace holds the page `doc_id` and the shell has no content
+/// of it. Such a page has no editor, so it has no block that takes a tap or text.
+fn is_content_unloaded(state: &MobileAppState, doc_id: &str) -> bool {
+    let ws = state.active_workspace();
+    ws.store_backed && ws.doc_crdt_revision(doc_id).is_none()
 }
 
 fn estimated_body_top(nodes: &BTreeMap<String, AccessibilityNode>, fallback_top: f32) -> f32 {
@@ -685,10 +687,11 @@ pub(crate) fn measure_page_content(
         node.bounds = measure(layout.blocks[0].rect());
     }
     clip_info_row_a11y(tree, state, doc_id, &layout, &measure);
-    let keep_body_placeholder =
-        doc.blocks.is_empty() && layout.blocks.get(1).is_none_or(|block| block.editable());
+    let keep_body_placeholder = doc.blocks.is_empty()
+        && tree.nodes.contains_key(BODY_ID)
+        && layout.blocks.get(1).is_none_or(|block| block.editable());
     if keep_body_placeholder {
-        if let Some(body) = tree.nodes.get_mut("mobile.page.block.body")
+        if let Some(body) = tree.nodes.get_mut(BODY_ID)
             && let Some(first) = layout.blocks.get(1)
         {
             body.bounds = measure(first.rect());
@@ -698,7 +701,7 @@ pub(crate) fn measure_page_content(
         return;
     }
     let stale: Vec<String> = block_node_ids(tree)
-        .filter(|id| !keep_body_placeholder || id.as_str() != "mobile.page.block.body")
+        .filter(|id| !keep_body_placeholder || id.as_str() != BODY_ID)
         .chain(
             tree.nodes
                 .range::<str, _>((Bound::Included(DATABASE_PREFIX), Bound::Unbounded))
@@ -718,7 +721,7 @@ pub(crate) fn measure_page_content(
     let mut focus_in_tree = false;
     let mut database_blocked = None;
     if keep_body_placeholder {
-        shown.push((f32::NEG_INFINITY, "mobile.page.block.body".into()));
+        shown.push((f32::NEG_INFINITY, BODY_ID.into()));
     }
     for block in FlowLayout::blocks_intersecting_y(&layout, top, bottom) {
         if block.is_title_block {

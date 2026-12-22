@@ -682,20 +682,26 @@ async fn a_host_wake_delivers_awareness_to_the_embedded_editor_and_disconnect_cl
             })
             .unwrap()
     });
-    let wait_for_tick = |previous: i64| {
-        let completed = completed.clone();
-        let platform = platform.clone();
-        async move {
-            platform.advance_clock(Duration::from_millis(16));
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while completed.get() <= previous {
-                    platform.run_until_parked();
-                    tokio::task::yield_now().await;
+    // A tick that runs when an event arrives ends without it, and the wake starts the next one.
+    // The clock never reaches the timed tick, so only wakes start ticks.
+    let wait_until = async |what: &str, check: &mut dyn FnMut() -> bool| {
+        platform.advance_clock(Duration::from_millis(16));
+        let mut seen = completed.get();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                platform.run_until_parked();
+                if check() {
+                    break;
                 }
-            })
-            .await
-            .expect("awareness wake did not complete");
-        }
+                if completed.get() != seen {
+                    seen = completed.get();
+                    platform.advance_clock(Duration::from_millis(16));
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(what);
     };
     let wake = || {
         app.update(|app| {
@@ -720,7 +726,7 @@ async fn a_host_wake_delivers_awareness_to_the_embedded_editor_and_disconnect_cl
     };
     // Start the first host tick before injecting peer events.
     wake();
-    wait_for_tick(0).await;
+    wait_until("the first tick", &mut || completed.get() > 0).await;
     let mut remote = RoomAwareness::new(92).unwrap();
     let mut payload = AwarenessPayload::new("Sam", "#18A0FB");
     payload
@@ -732,16 +738,15 @@ async fn a_host_wake_delivers_awareness_to_the_embedded_editor_and_disconnect_cl
         addresses: vec![address.clone()],
     });
     peer.set_event(PeerSyncEvent::Awareness { address, update_v1 });
-    let previous = completed.get();
     wake();
-    wait_for_tick(previous).await;
-    assert!(
-        !peer.take_awareness().is_empty(),
-        "the subscription ACK publishes the initial editor presence"
-    );
-    assert!(frame_has_caret());
+    wait_until(
+        "the subscription ACK publishes the initial editor presence",
+        &mut || !peer.take_awareness().is_empty(),
+    )
+    .await;
+    let mut caret_shows = frame_has_caret;
+    wait_until("the remote caret shows", &mut caret_shows).await;
 
-    let previous = completed.get();
     app.update(|app| {
         window
             .update(app, |view, window, cx| {
@@ -757,24 +762,27 @@ async fn a_host_wake_delivers_awareness_to_the_embedded_editor_and_disconnect_cl
             .unwrap()
     });
     platform.advance_clock(Duration::from_millis(60));
-    wait_for_tick(previous).await;
     let mut observer = RoomAwareness::new(93).unwrap();
-    for update in peer.take_awareness() {
-        observer.apply_update(&update, 0).unwrap();
-    }
-    assert!(observer.remote_payloads().any(|(_, payload)| {
-        payload.user.name == "Lin"
-            && payload
-                .page_selections(&doc_id)
-                .any(|selection| selection["from"]["index"] == 3)
-    }));
+    wait_until("the peer gets the moved caret", &mut || {
+        for update in peer.take_awareness() {
+            observer.apply_update(&update, 0).unwrap();
+        }
+        observer.remote_payloads().any(|(_, payload)| {
+            payload.user.name == "Lin"
+                && payload
+                    .page_selections(&doc_id)
+                    .any(|selection| selection["from"]["index"] == 3)
+        })
+    })
+    .await;
 
     peer.set_state(PeerSyncState::Offline);
     peer.set_event(PeerSyncEvent::Disconnected);
-    let previous = completed.get();
     wake();
-    wait_for_tick(previous).await;
-    assert!(!frame_has_caret());
+    wait_until("the disconnect clears the caret", &mut || {
+        !frame_has_caret()
+    })
+    .await;
     drop((app, window));
     std::fs::remove_dir_all(dir).unwrap();
 }

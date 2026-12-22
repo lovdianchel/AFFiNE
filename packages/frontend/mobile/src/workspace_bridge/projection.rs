@@ -264,6 +264,7 @@ impl MobileWorkspaceBridge {
             let rev = state
                 .active_workspace_mut()
                 .set_doc_crdt_update(doc_id, update_v1);
+            state.active_workspace_mut().settle_stored_page(doc_id);
             self.synced_crdt_rev.insert(doc_id.to_string(), rev);
         }
     }
@@ -316,10 +317,12 @@ impl MobileWorkspaceBridge {
         doc_id: &str,
         include_crdt_bytes: bool,
     ) {
-        let Some(rev) = self.session.doc_revision(doc_id) else {
+        let Some(rev) = self.session.doc_instance_version(doc_id) else {
             return;
         };
-        let rev_unchanged = self.projected_session_rev.get(doc_id) == Some(&rev);
+        let ws = state.active_workspace();
+        let rev_unchanged = self.projected_session_rev.get(doc_id) == Some(&rev)
+            && ws.stored_page_base(doc_id).is_none();
         let cached = state
             .active_workspace()
             .doc_crdt_updates()
@@ -346,7 +349,7 @@ impl MobileWorkspaceBridge {
             return false;
         }
         let before = VisibleStamp::of(state);
-        let _ = self.sync_from_state(state, now_ms);
+        let merged = self.sync_from_state(state, now_ms).is_ok();
         let status = self.session.sync_status();
         state.set_sync_status(status);
         state.apply_bridge_sync_status(status, state.last_now_ms);
@@ -359,18 +362,29 @@ impl MobileWorkspaceBridge {
         }
         self.sync_root_and_folders_into_state(state);
 
-        let dirty_docs: Vec<(String, u64)> = self
-            .session
-            .open_doc_revisions()
-            .filter(|(id, rev)| self.projected_session_rev.get(*id) != Some(rev))
-            .map(|(id, rev)| (id.to_string(), rev))
-            .collect();
         let active_doc_id = match &state.route {
             crate::state::MobileRoute::Page(id) => Some(id.clone()),
             _ => None,
         };
+        let ws = state.active_workspace();
+        let mut pinned = ws.needed_pages().clone();
+        pinned.extend(active_doc_id);
+        let dirty_docs: Vec<_> = self
+            .session
+            .open_doc_versions()
+            .filter(|(id, rev)| {
+                self.projected_session_rev.get(*id) != Some(rev)
+                    || ws.stored_page_base(id).is_some()
+                    || (ws.needed_pages().contains(*id) && ws.doc_crdt_revision(id).is_none())
+            })
+            // An edit that did not merge stays in the shell.
+            .filter(|(id, _)| {
+                merged || self.synced_crdt_rev.get(*id).copied() == ws.doc_crdt_revision(id)
+            })
+            .map(|(id, rev)| (id.to_string(), rev))
+            .collect();
         for (doc_id, rev) in dirty_docs {
-            if active_doc_id.as_deref() == Some(doc_id.as_str())
+            if pinned.contains(&doc_id)
                 || state
                     .active_workspace()
                     .doc_crdt_updates()
@@ -380,6 +394,12 @@ impl MobileWorkspaceBridge {
             }
             self.project_doc_blocks(state, &doc_id);
             self.projected_session_rev.insert(doc_id, rev);
+        }
+        if merged {
+            self.session.set_pinned_open_docs(pinned);
+            for doc_id in self.session.evict_idle_open_docs().doc_ids {
+                self.release_projected_page(state, &doc_id);
+            }
         }
         before != VisibleStamp::of(state)
     }

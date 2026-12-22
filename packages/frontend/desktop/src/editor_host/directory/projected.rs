@@ -58,11 +58,11 @@ type ProjectionKey = (u64, u64);
 #[derive(Default)]
 pub(super) struct ProjectedReferences {
     pub(super) has_surface_refs: bool,
-    roots: HashMap<String, SurfaceRefDocDependencies>,
+    pub(super) roots: HashMap<String, SurfaceRefDocDependencies>,
     root_folds: Vec<(String, Option<Rc<PageFolds>>)>,
-    cursor: Option<((u64, u64), u64)>,
+    cursor: Option<((u64, u64, u64), u64)>,
     projection_keys: HashMap<String, ProjectionKey>,
-    dependencies: HashMap<String, Option<ProjectionKey>>,
+    pub(super) dependencies: HashMap<String, Option<ProjectionKey>>,
     projection_rev: u64,
     seen_projection_rev: u64,
 }

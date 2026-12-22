@@ -119,6 +119,16 @@ pub fn blocks_from_snapshot(
         .collect()
 }
 
+/// The changes in `update` that a page with the state vector `base` does not have.
+fn changes_after(doc_id: &str, update: &[u8], base: &[u8]) -> ClientResult<Vec<u8>> {
+    let changes = || -> Result<Vec<u8>, blocksuite_playground_doc::DocError> {
+        let mut page = blocksuite_playground_doc::session::PageDocSession::new(doc_id, 1)?;
+        page.apply_remote_update_v1(update)?;
+        page.encode_diff_v1(base)
+    };
+    changes().map_err(|e| affine_client::ClientError::Store(e.to_string()))
+}
+
 /// Live workspace controller synchronizing [`WorkspaceSession`] into [`MobileAppState`].
 pub struct MobileWorkspaceBridge {
     session: WorkspaceSession,
@@ -131,7 +141,7 @@ pub struct MobileWorkspaceBridge {
     synced_docs: Option<(u64, u64)>,
     // Advance only after projecting the session back into the shell. A local merge can
     // also contain peer edits that the shell has not observed yet.
-    projected_session_rev: HashMap<String, u64>,
+    projected_session_rev: HashMap<String, (affine_client::DocInstanceGen, u64)>,
     projected_root_rev: Option<u64>,
     projected_folders_rev: Option<u64>,
     projected_doc_props_rev: Option<u64>,
@@ -211,10 +221,35 @@ impl MobileWorkspaceBridge {
         &mut self.session
     }
 
-    /// Keep the session state of the loaded document `doc_id` in the shell cache.
+    /// Forget what the shell got of the pages that the session released.
+    pub(super) fn release_projected_page(&mut self, state: &mut MobileAppState, doc_id: &str) {
+        state.active_workspace_mut().release_page(doc_id);
+        self.synced_crdt_rev.remove(doc_id);
+        self.projected_session_rev.remove(doc_id);
+    }
+
+    /// Fail the next merge of the shell before it takes an edit. `doc_id` is any page.
+    #[cfg(test)]
+    pub(crate) fn fail_next_merge(&mut self, doc_id: &str) {
+        (self.pending_journal_dates).insert(doc_id.to_owned(), "2026-12-20".to_owned());
+        self.fail_next_journal_date_write = true;
+    }
+
+    /// Whether the session can write into the active workspace of `state`: it is the same
+    /// workspace of the same account, and its permission stands.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn can_project(&self, state: &MobileAppState) -> bool {
+        self.is_for(state.active_workspace())
+            && self.session.sync_status() != affine_client::WorkspaceSyncStatus::PermissionRevoked
+    }
+
+    /// Keep the session state of the loaded document `doc_id` in the shell cache. Bytes that
+    /// the cache holds already stay.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn cache_doc_bytes(&mut self, state: &mut MobileAppState, doc_id: &str) {
-        self.sync_single_doc_into_state(state, doc_id, true);
+        if self.can_project(state) && state.active_workspace().doc_crdt_revision(doc_id).is_none() {
+            self.sync_single_doc_into_state(state, doc_id, true);
+        }
     }
 
     /// Total CRDT bytes that forward syncs read from the shell cache and merged into the session.
@@ -325,6 +360,11 @@ impl MobileWorkspaceBridge {
                 if self.synced_crdt_rev.get(doc_id) == Some(&rev) {
                     continue;
                 }
+                // Bytes that the shell read from the store are no local edit.
+                if ws.is_stored_page_unedited(doc_id) {
+                    self.synced_crdt_rev.insert(doc_id.to_string(), rev);
+                    continue;
+                }
                 self.merged_crdt_bytes += update_v1.len() as u64;
                 // A document that the shell created (such as a linked document with its first
                 // content) joins the workspace root before its content.
@@ -333,12 +373,21 @@ impl MobileWorkspaceBridge {
                 {
                     merged += 1;
                 }
-                if self
-                    .session
-                    .merge_local_doc_update(doc_id, update_v1, now_ms)?
-                {
-                    merged += 1;
-                }
+                // The session does not hold the page yet: give it only the edits after the stored
+                // content.
+                let edits = match ws.stored_page_base(doc_id) {
+                    Some(base) if !self.session.is_doc_loaded(doc_id) => {
+                        Some(changes_after(doc_id, update_v1, base)?)
+                    }
+                    _ => None,
+                };
+                let changed = match edits {
+                    Some(edits) => self.merge_local_doc_diff(doc_id, &edits, now_ms)?,
+                    None => self
+                        .session
+                        .merge_local_doc_update(doc_id, update_v1, now_ms)?,
+                };
+                merged += usize::from(changed);
                 self.synced_crdt_rev.insert(doc_id.to_string(), rev);
             }
             self.synced_crdt_generation = Some(generation);

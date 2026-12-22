@@ -25,6 +25,8 @@ mod catalog_docs;
 mod linked_create;
 mod probes;
 mod projected;
+#[cfg(not(target_family = "wasm"))]
+mod shown;
 use catalog_docs::CatalogDocs;
 use probes::Probes;
 pub(super) use projected::{PageFolds, ProjectionRoot};
@@ -43,7 +45,7 @@ struct Catalog {
     docs: CatalogDocs,
     journal_dates: HashMap<String, EditorDocId>,
     meta_revision: Option<u64>,
-    doc_cursor: Option<(u64, u64)>,
+    doc_cursor: Option<(u64, u64, u64)>,
     explicit_today: Option<CivilDate>,
     last_today: Option<CivilDate>,
     readonly: bool,

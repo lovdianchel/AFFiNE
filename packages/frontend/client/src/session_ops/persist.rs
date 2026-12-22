@@ -132,9 +132,10 @@ impl WorkspaceSession {
         intent: PushIntent,
         now_ms: i64,
     ) -> ClientResult<LocalPush> {
+        let doc_id = doc_id.into();
+        let written_id = doc_id.clone();
         #[cfg(feature = "cloud-sync")]
         let (proof, digest) = {
-            let doc_id = doc_id.into();
             let ready = self
                 .sync
                 .as_ref()
@@ -187,6 +188,7 @@ impl WorkspaceSession {
             let _ = (doc_id, update, intent);
             RowProof::Unproven
         };
+        self.open_marks.note_local_write(&written_id);
         Ok(LocalPush {
             stamp: RowStamp {
                 event_ms: Some(now_ms),

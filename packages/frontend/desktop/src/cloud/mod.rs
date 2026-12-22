@@ -38,6 +38,8 @@ mod shell;
 mod sign_in_flow;
 mod sign_in_style;
 mod sign_in_view;
+#[cfg(test)]
+mod stored_page_tests;
 mod sync_progress;
 #[cfg(not(target_family = "wasm"))]
 mod vault;
@@ -61,7 +63,7 @@ pub use billing_ops::{BillingState, INVOICE_PAGE_SIZE};
 pub use collab::{
     CatalogPorts, DesktopCollabPorts, DesktopCollabState, DesktopCopyBlobs, DesktopLocalCopyHost,
     DocFactsPorts, HistoryModalState, InviteModalState, InviteOutcomeKind, LeaveWorkspaceChoice,
-    MembersPanelState, SharePublishState, StreamPorts, WorkspaceBlobPorts,
+    MembersPanelState, PreparedLocalCopy, SharePublishState, StreamPorts, WorkspaceBlobPorts,
 };
 pub use controller::{DesktopCloud, DesktopCloudHost, DesktopSignInAction};
 pub use deployment::DesktopReleaseChannel;
@@ -266,7 +268,7 @@ pub(crate) struct CloudBinding {
     #[cfg(target_arch = "wasm32")]
     pub web_root_revision: Option<(u64, Vec<Option<u64>>)>,
     #[cfg(target_arch = "wasm32")]
-    pub web_doc_revisions: BTreeMap<String, u64>,
+    pub web_doc_revisions: BTreeMap<String, (u64, u64)>,
 }
 
 /// An account-scoped replica supplied by the host. The shell and the host share the

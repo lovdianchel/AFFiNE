@@ -498,7 +498,7 @@ impl SqliteWorkspaceStore {
                 continue;
             };
             session.replay_unhydrated_deltas_into(&doc_id, &mut page);
-            session.seed_unpushed_subdoc_baseline(doc_id.clone(), page);
+            session.register_unopened_unpushed_doc(doc_id.clone(), page);
             session.ensure_loaded_doc_synced(&doc_id, now_ms);
         }
         Ok(())

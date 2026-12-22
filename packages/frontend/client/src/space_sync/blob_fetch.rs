@@ -140,6 +140,11 @@ impl Default for FetchedBlobs {
 }
 
 impl FetchedBlobs {
+    /// Drop the blob keys of a closed page. Another page session can repeat its revision.
+    pub(crate) fn forget_doc_refs(&mut self, doc_id: &str) {
+        self.refs.remove(doc_id);
+    }
+
     pub(super) fn touch(&mut self, key: &str) {
         if self.bytes.contains_key(key) {
             self.lru_clock = self.lru_clock.wrapping_add(1);

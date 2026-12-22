@@ -33,6 +33,7 @@ mod native_media;
 mod notices;
 mod notifications_sheet;
 mod page;
+mod page_content;
 mod page_contrib_bar;
 pub(crate) mod page_directory;
 pub(crate) mod page_doc_info_row;
@@ -493,6 +494,8 @@ impl Render for MobileShellView {
         let search_focused = self.search_focus.is_focused(window);
 
         let chrome = self.resolve_page_chrome(viewport_w, viewport_h);
+        #[cfg(not(target_family = "wasm"))]
+        self.show_connected_page();
         let editor_entity = match self.state.route.clone() {
             MobileRoute::Page(doc_id) => {
                 let editor = self

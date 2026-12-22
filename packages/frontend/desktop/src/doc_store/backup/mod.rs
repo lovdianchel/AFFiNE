@@ -1,12 +1,19 @@
 //! Full local `.affine` SQLite workspace backup export for [`DesktopDocStore`].
 
+mod export;
 mod local_copy;
+
+pub(crate) use local_copy::StoredCopy;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use local_copy::StoredCopyRead;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use affine_store::workspace_db::{USERDATA_TABLE_NAMES, WORKSPACE_DB_TABLE_NAMES, WorkspaceDb};
 #[cfg(not(target_family = "wasm"))]
 use anyhow::Context as _;
+use export::StoredPages;
+pub(crate) use export::WorkspaceExport;
 
 use super::{
     DesktopDocStore, DesktopWorkspace, DocHydrationState, WorkspaceBucket, WorkspaceKind,
@@ -23,95 +30,21 @@ impl DesktopDocStore {
     pub fn export_workspace_updates(
         &mut self,
     ) -> anyhow::Result<(String, String, Vec<(String, Vec<u8>)>)> {
-        let mut updates = Vec::new();
-        let (space_id, workspace_name) = self.stream_workspace_updates(|id, bytes| {
-            updates.push((id, bytes));
-            Ok(())
-        })?;
-        Ok((space_id, workspace_name, updates))
+        WorkspaceExport::start(self)?.into_updates()
     }
 
-    fn stream_workspace_updates(
-        &mut self,
-        mut emit: impl FnMut(String, Vec<u8>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(String, String)> {
-        let ws = self.active_workspace();
-        let (space_id, workspace_name) = (ws.id.clone(), ws.name.clone());
-        let mut doc_ids: BTreeSet<String> = self.docs.keys().cloned().collect();
-        let mut emitted = BTreeSet::new();
-        let now = self.writer_now();
-        let extra = if let Some(res) = self.with_session(now, |session| {
-            let store_err = |e: anyhow::Error| affine_client::ClientError::Store(e.to_string());
-            let dir = session.directory().lock_directory();
-            emit_db_records(&space_id, dir.db(), &mut |id, bytes| {
-                emitted.insert(id.clone());
-                emit(id, bytes)
-            })
-            .map_err(store_err)?;
-            drop(dir);
-            doc_ids.extend(session.open_doc_revisions().map(|(id, _)| id.to_owned()));
-            let mut extra = Vec::new();
-            for id in &doc_ids {
-                if let Some(bytes) = session.doc_update_v1(id) {
-                    emitted.insert(id.clone());
-                    emit(id.clone(), bytes).map_err(store_err)?;
-                } else {
-                    extra.push(id.clone());
-                }
-            }
-            Ok(extra)
-        }) {
-            res.map_err(|e| anyhow::anyhow!("{e}"))?
-        } else {
-            emit_db_records(&space_id, self.directory.db(), &mut |id, bytes| {
-                emitted.insert(id.clone());
-                emit(id, bytes)
-            })?;
-            doc_ids.into_iter().collect()
-        };
-        for id in extra {
-            if let Some(bytes) = self.export_local_doc_bytes(&id)? {
-                emitted.insert(id.clone());
-                emit(id, bytes)?;
-            }
-        }
-        self.stream_sqlite_backing_records(|id| emitted.contains(id), &mut emit)?;
-        Ok((space_id, workspace_name))
-    }
-
-    fn export_local_doc_bytes(&self, doc_id: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let Some(entry) = self.docs.get(doc_id) else {
-            return Ok(None);
-        };
-        if !entry.is_hydrated() {
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(backing) = &self.sqlite_backing
-                && let Some(bytes) = backing.load_doc_update(doc_id)?
-            {
-                return Ok(Some(bytes));
-            }
-        }
-        Ok(Some(entry.encode_update_v1()?))
-    }
-
-    fn stream_sqlite_backing_records(
-        &self,
-        mut skip: impl FnMut(&str) -> bool,
-        emit: &mut impl FnMut(String, Vec<u8>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        #[cfg(target_family = "wasm")]
-        let _ = (&mut skip, emit);
+    /// Where the pages that are not in memory are: the read-only file of the workspace, or the
+    /// live database of the bound replica.
+    fn stored_pages(&self) -> StoredPages {
         #[cfg(not(target_family = "wasm"))]
-        if let Some(backing) = &self.sqlite_backing {
-            for doc_id in backing.list_doc_ids()? {
-                if !skip(&doc_id)
-                    && let Some(bytes) = backing.load_doc_update(&doc_id)?
-                {
-                    emit(doc_id, bytes)?;
-                }
-            }
+        if let Some(file) = &self.sqlite_backing {
+            return StoredPages::File(file.clone());
         }
-        Ok(())
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(lease) = self.stored_doc_lease() {
+            return StoredPages::Replica(lease.clone());
+        }
+        StoredPages::None
     }
 
     pub fn export_workspace_backup(&mut self, now_ms: i64) -> anyhow::Result<WorkspaceBackup> {
@@ -147,40 +80,7 @@ impl DesktopDocStore {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let ws = self.active_workspace();
-            let (space_id, stem) = (ws.id.clone(), sanitize_backup_stem(&ws.name, &ws.id));
-            let nonce = blocksuite_playground_doc::try_random_client_id()?;
-            let path = std::env::temp_dir().join(format!("affine-export-{nonce:x}.affine"));
-            let backing_path = self.sqlite_backing.as_ref().map(|b| b.path.clone());
-            let path_ref = path.as_path();
-            let space_ref = space_id.as_str();
-            let bp = backing_path.as_deref();
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(String, Vec<u8>)>>(1);
-            let write_res = std::thread::scope(|scope| {
-                let worker = scope.spawn(move || {
-                    write_backup_sqlite(path_ref, space_ref, bp, extra_blobs, now_ms, rx)
-                });
-                let stream_res = self.stream_workspace_updates(|id, bin| {
-                    tx.send(Some((id, bin)))
-                        .map_err(|_| anyhow::anyhow!("backup export worker stopped"))
-                });
-                if stream_res.is_ok() {
-                    let _ = tx.send(None);
-                }
-                drop(tx);
-                worker
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("backup export worker panicked"))??;
-                stream_res
-            });
-            let bytes_res = write_res.and_then(|_| Ok(std::fs::read(&path)?));
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-            }
-            Ok(WorkspaceBackup {
-                filename: format!("{stem}.affine"),
-                bytes: bytes_res?,
-            })
+            WorkspaceExport::start(self)?.into_backup(extra_blobs, now_ms)
         }
     }
 
@@ -243,7 +143,7 @@ impl DesktopDocStore {
         if loading > 0 {
             return Err(BlobCheckBlocked::Loading(loading).into());
         }
-        let mut missing = 0usize;
+        let mut cold = Vec::new();
         for id in ids {
             if let Some(entry) = self.docs.get(&id)
                 && (entry.is_hydrated()
@@ -254,27 +154,28 @@ impl DesktopDocStore {
                 sources.insert(id, entry.encode_update_v1()?);
                 continue;
             }
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(backing) = &self.sqlite_backing
-                && let Some(bytes) = backing.load_doc_update(&id)?
-            {
-                sources.insert(id, bytes);
-                continue;
-            }
-            missing += 1;
+            cold.push(id);
         }
+        let stored = self.stored_pages();
+        sources.extend(stored.read(&cold)?);
+        let missing = cold.iter().filter(|id| !sources.contains_key(*id)).count();
         if missing > 0 {
             return Err(BlobCheckBlocked::Missing(missing).into());
         }
-        let mut extra = Vec::new();
-        self.stream_sqlite_backing_records(|id| sources.contains_key(id), &mut |id, bytes| {
-            extra.push((id, bytes));
-            Ok(())
-        })?;
-        let mut merged = Vec::with_capacity(sources.len() + extra.len());
-        merged.extend(sources);
-        merged.extend(extra);
-        Ok(merged)
+        // The documents that the file holds and the workspace does not list come last.
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+        let mut orphans = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        if let StoredPages::File(file) = &stored {
+            for id in file.list_doc_ids()? {
+                if !sources.contains_key(&id)
+                    && let Some(bytes) = file.load_doc_update(&id)?
+                {
+                    orphans.push((id, bytes));
+                }
+            }
+        }
+        Ok(sources.into_iter().chain(orphans).collect())
     }
 }
 
@@ -340,53 +241,6 @@ fn sanitize_backup_stem(name: &str, fallback: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn write_backup_sqlite(
-    path: &std::path::Path,
-    space_id: &str,
-    backing_path: Option<&std::path::Path>,
-    extra_blobs: Option<&BTreeMap<String, Vec<u8>>>,
-    now_ms: i64,
-    rx: std::sync::mpsc::Receiver<Option<(String, Vec<u8>)>>,
-) -> anyhow::Result<()> {
-    use affine_store::sqlite::{DocRecord, SqliteDocStorage, millis_to_naive_utc};
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let storage = SqliteDocStorage::new(path.to_string_lossy().into_owned());
-        storage.connect().await?;
-        let timestamp = millis_to_naive_utc(now_ms);
-        let res = async {
-            storage.set_space_id(space_id).await?;
-            let mut committed = false;
-            for msg in rx {
-                let Some((doc_id, bin)) = msg else {
-                    committed = true;
-                    break;
-                };
-                let rec = DocRecord {
-                    doc_id,
-                    bin,
-                    timestamp,
-                };
-                storage.set_doc_snapshot(&rec).await?;
-            }
-            if committed {
-                if let Some(extra) = extra_blobs {
-                    stream_blobs_to_storage(&storage, backing_path, extra).await?;
-                }
-                storage.checkpoint().await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        storage.close().await;
-        res
-    })
 }
 
 #[cfg(not(target_family = "wasm"))]

@@ -3,6 +3,7 @@
 use crate::{
     MobileShellView, MobileWorkspaceBridge,
     host_sync_bridge::{CloudBlobPorts, WorkspaceKey},
+    page_loads::PageLoads,
     shell_actions::try_workspace_bridge,
     state::{MobileAppState, WorkspaceData, workspace_account_scope},
     workspace_bridge::CloudBlobSync,
@@ -30,7 +31,7 @@ const WAKE_SPACING: Duration = Duration::from_millis(16);
 pub(crate) struct ConnectedWorkspace {
     pub(crate) workspace_id: String,
     /// Account of a cloud workspace. Two accounts can hold the same workspace ID.
-    account: Option<AccountScope>,
+    pub(crate) account: Option<AccountScope>,
     pub(crate) host: SqliteSyncHost,
     pub(crate) now_ms: Box<dyn Fn() -> i64>,
     // A cloud move can keep the bridge between reads. Count only scheduled sync and media work.
@@ -39,8 +40,10 @@ pub(crate) struct ConnectedWorkspace {
     deferred: Option<WorkspaceKey>,
     /// A local edit of a workspace with a ready document peer or a host signal starts the next
     /// tick at once. The timer only keeps the connection alive and retries.
-    wake: SyncWake,
-    blob_wake: Option<SyncWake>,
+    pub(crate) wake: SyncWake,
+    pub(crate) blob_wake: Option<SyncWake>,
+    /// The loads of the pages that the shell shows (`page_loads.rs`).
+    pub(crate) pages: PageLoads,
     /// Only a workspace that syncs with a document peer watches its edits: a local one keeps
     /// the timed save.
     _edits: Option<ui::Subscription>,
@@ -54,6 +57,13 @@ pub(crate) struct ConnectedWorkspace {
 impl ConnectedWorkspace {
     pub(crate) fn has_pending_work(&self) -> bool {
         Arc::strong_count(&self.work) > 1
+    }
+
+    /// Whether this is the connection that `identity` names.
+    pub(crate) fn is_same(&self, identity: &Weak<()>) -> bool {
+        identity
+            .upgrade()
+            .is_some_and(|work| Arc::ptr_eq(&work, &self.work))
     }
 
     /// Whether `ws` is the workspace of this connection: the same ID of the same account.
@@ -93,14 +103,14 @@ impl ConnectedWorkspace {
 
 /// The shell's connection while it is the connection that `identity` names and its workspace is
 /// the shown one. A tick runs only then.
-fn current_connection<'a>(
+pub(crate) fn current_connection<'a>(
     shell: &'a MobileShellView,
     identity: &Weak<()>,
 ) -> Option<&'a ConnectedWorkspace> {
-    shell.connection.as_ref().filter(|c| {
-        identity.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &c.work))
-            && c.is_workspace(shell.state.active_workspace())
-    })
+    shell
+        .connection
+        .as_ref()
+        .filter(|c| c.is_same(identity) && c.is_workspace(shell.state.active_workspace()))
 }
 
 /// Decide whether the mobile sync loop should reconcile the active editor's host-failed image set
@@ -182,6 +192,9 @@ impl MobileShellView {
         });
         let synced = bridge.session().document_peer().is_some();
         let awareness = bridge.session().awareness_workspace();
+        let work = Arc::new(());
+        let identity = Arc::downgrade(&work);
+        let pages = PageLoads::new(bridge.session(), identity.clone(), cx);
         self.mount_workspace_bridge(bridge, now_ms);
         self.page_editor.blob_bridge = self.workspace_bridge.as_ref().map(Arc::downgrade);
         self.state.active_workspace_mut().store_backed = true;
@@ -194,8 +207,6 @@ impl MobileShellView {
                     .saturating_add(clock.now().saturating_duration_since(start).as_millis() as i64)
             }
         };
-        let work = Arc::new(());
-        let identity = Arc::downgrade(&work);
         self.set_editor_awareness_workspace(awareness.map(|workspace| (workspace, wake.clone())));
         let mut waiter = wake.waiter();
         if wake.generation() != 0 {
@@ -244,6 +255,7 @@ impl MobileShellView {
             deferred: None,
             wake: wake.clone(),
             blob_wake: blobs.is_some().then(|| blob_wake.clone()),
+            pages,
             _edits: edits,
             preview_read_in_flight: false,
             preview_wake_at: None,
@@ -277,7 +289,10 @@ impl MobileShellView {
                                 let Ok(mut bridge) = try_workspace_bridge(&shared) else {
                                     return Some(Ok(None));
                                 };
-                                shell.sync_connected_workspace_bridge(&mut bridge, time)
+                                let merged =
+                                    shell.sync_connected_workspace_bridge(&mut bridge, time);
+                                shell.follow_shown_page(&mut bridge, time);
+                                merged
                             };
                             Some(merged.map(|merged| Some((merged, shared, work))))
                         }) else {
@@ -409,6 +424,12 @@ impl MobileShellView {
                         // The cards of the pages that a committed flush wrote check their clocks.
                         let written = bridge.take_written_docs();
                         let wrote_docs = !written.is_empty();
+                        let missing: Vec<String> = (shell.state.active_workspace())
+                            .needed_pages()
+                            .iter()
+                            .filter(|id| bridge.session().is_remote_doc_missing(id))
+                            .cloned()
+                            .collect();
                         let blob_rev = bridge.session().fetched_blob_revision();
                         let fetched_any = !fetched.is_empty();
                         let editor_target = shell.page_editor().filter(|editor| {
@@ -448,6 +469,8 @@ impl MobileShellView {
                                 }
                             });
                         }
+                        changed |= shell.retry_page_loads(&written, &missing);
+                        changed |= shell.run_page_commands(cx);
                         if wrote_docs {
                             shell.recheck_preview_cards(written, cx);
                         }
@@ -506,7 +529,7 @@ impl MobileShellView {
         }
     }
 
-    fn visible_blob_page(&self) -> Option<&str> {
+    pub(crate) fn visible_blob_page(&self) -> Option<&str> {
         if self.public_view.is_some() {
             return None;
         }
@@ -528,161 +551,12 @@ impl MobileShellView {
         })
     }
 
-    /// Record `CreateDoc` items drained during `render()` into their originating workspace buckets
-    /// and immediately attempt persistence.
-    pub(super) fn record_created_editor_docs(
-        &mut self,
-        created: Vec<crate::views::page_directory::ScopedCreatedDoc>,
-        now_ms: f64,
-    ) {
-        self.enqueue_scoped_created_docs(created);
-        self.persist_created_editor_docs(now_ms);
-    }
-
-    fn enqueue_scoped_created_docs(
-        &mut self,
-        created: Vec<crate::views::page_directory::ScopedCreatedDoc>,
-    ) {
-        for (scope, doc) in created {
-            if let Some(ws) = self
-                .state
-                .workspace_store
-                .iter()
-                .find(|ws| ws.scope == scope)
-            {
-                let key = WorkspaceKey::of(ws);
-                self.pending_created_docs.entry(key).or_default().push(doc);
-            }
-        }
-    }
-
-    fn drain_pending_created_editor_docs(&mut self, now_ms: i64) {
-        let dir = self.page_editor.dir.clone();
-        let created = crate::views::page_directory::drain_created_docs_for_shell(
-            &mut self.state,
-            &dir,
-            now_ms,
-        );
-        if !created.is_empty() {
-            self.enqueue_scoped_created_docs(created);
-        }
-    }
-
-    /// Shared sync entry for `tick`, `flush_connected_workspace`, `prepare_workspace_detach`, and
-    /// immediate `CreateDoc` persistence: drains any pre-render `CreateDoc`s into their originating
-    /// workspaces, registers pending created documents of the connected workspace first, and clears
-    /// them only on success.
-    pub(crate) fn sync_connected_workspace_bridge(
-        &mut self,
-        bridge: &mut MobileWorkspaceBridge,
-        now_ms: i64,
-    ) -> ClientResult<usize> {
-        self.drain_pending_created_editor_docs(now_ms);
-        let Some(ws) = self
-            .connection
-            .as_ref()
-            .and_then(|c| c.workspace(&self.state))
-        else {
-            return Ok(0);
-        };
-        let key = WorkspaceKey::of(ws);
-        if let Some(pending) = self.pending_created_docs.get(&key) {
-            bridge.register_created_docs(ws, pending, now_ms)?;
-            self.pending_created_docs.remove(&key);
-            return Ok(1);
-        }
-        bridge.sync_from_workspace(ws, now_ms)
-    }
-
-    /// Immediately register newly created editor documents (`@` linked doc / journal) in the
-    /// mounted `WorkspaceSession` and wake SQLite/cloud persistence so they survive a cold restart
-    /// even if the user never opens them.
-    pub(super) fn persist_created_editor_docs(&mut self, now_ms: f64) {
-        let key = WorkspaceKey::of(self.state.active_workspace());
-        let Some(connection) = &self.connection else {
-            self.pending_created_docs.remove(&key);
-            return;
-        };
-        if !connection.is_workspace(self.state.active_workspace()) {
-            return;
-        }
-        let Some(shared) = self.workspace_bridge.clone() else {
-            return;
-        };
-        let doc_now_ms = self.doc_edit_time_ms(now_ms);
-        let has_pending_for_ws = self.pending_created_docs.contains_key(&key);
-        if let Ok(mut bridge) = try_workspace_bridge(&shared) {
-            let _ = self.sync_connected_workspace_bridge(&mut bridge, doc_now_ms);
-        }
-        if has_pending_for_ws {
-            self.wake_workspace_sync();
-        }
-    }
-
     /// Start the next sync tick of the connected workspace at once, for example when the host
     /// transport received a frame.
     pub fn wake_workspace_sync(&self) {
         if let Some(connection) = &self.connection {
             connection.wake.wake();
         }
-    }
-
-    /// Load page `doc_id` of the connected workspace from SQLite into its session and show it.
-    /// Returns `true` when the page was not in the session and now is. The call waits for a
-    /// running sync tick, and fails while the shell shows another workspace.
-    pub fn hydrate_connected_doc(&mut self, doc_id: &str, now_ms: i64) -> ClientResult<bool> {
-        let (Some(connection), Some(shared)) = (&self.connection, &self.workspace_bridge) else {
-            return Err(ClientError::Store("no workspace is connected".into()));
-        };
-        // A page loads only into the session of the shown workspace.
-        if !connection.is_workspace(self.state.active_workspace()) {
-            return Err(ClientError::Store(
-                "the connected workspace is not the shown one".into(),
-            ));
-        }
-        let is_visible = self.visible_blob_page() == Some(doc_id);
-        let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let hydrated = bridge.session().doc_revision(doc_id).is_none();
-        if hydrated {
-            let session = bridge.session_mut();
-            connection.host.save_local_with(|runtime, store| {
-                runtime
-                    .block_on(store.open_or_hydrate_document(session, doc_id, now_ms))
-                    .map(|_| ())
-            })?;
-            bridge.sync_into_state(&mut self.state, now_ms);
-        }
-        drop(bridge);
-        MobileWorkspaceBridge::prewarm_doc_off_lock(
-            self.page_editor.blob_bridge.as_ref(),
-            self.state.active_workspace_mut(),
-            doc_id,
-            is_visible,
-        );
-        if hydrated
-            && is_visible
-            && let Some(wake) = &connection.blob_wake
-        {
-            wake.wake();
-        }
-        Ok(hydrated)
-    }
-
-    /// Load `doc_id` from SQLite and keep its state in the shell cache, so a shell edit of it
-    /// merges as an editor edit does. Returns whether the cache holds the state.
-    pub(crate) fn cache_connected_doc(&mut self, doc_id: &str, now_ms: i64) -> bool {
-        if self.hydrate_connected_doc(doc_id, now_ms).is_err() {
-            return false;
-        }
-        let Some(shared) = &self.workspace_bridge else {
-            return false;
-        };
-        let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
-        bridge.cache_doc_bytes(&mut self.state, doc_id);
-        self.state
-            .active_workspace()
-            .doc_crdt_updates()
-            .contains_key(doc_id)
     }
 
     /// Commit the shell's edits of the connected workspace to SQLite now. Returns the number of
@@ -971,7 +845,12 @@ mod tests {
             })
             .unwrap()
         });
-        platform.run_until_parked();
+        // The page that shows at the mount starts a tick of its own.
+        while ticks.get() == 0 {
+            platform.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(ticks.replace(0), 1);
         let redraws = Rc::new(Cell::new(0usize));
         let _observer = app.update(|cx| {
             let count = redraws.clone();

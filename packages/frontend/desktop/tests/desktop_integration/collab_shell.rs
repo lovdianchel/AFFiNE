@@ -2968,6 +2968,48 @@ fn leave_local_copy_preserves_hot_cold_and_sqlite_only_documents_and_files() {
 }
 
 #[test]
+fn a_leave_with_a_local_copy_waits_for_a_busy_session_without_a_blocked_shell() {
+    let shell = TestShell::new();
+    let cloud = MockCloud::new("alice");
+    cloud.add_signed_in_account("alice");
+    let members = MockMembersPort::default();
+    let key = (scope("alice"), "ws-team".to_owned());
+    let page = make_doc_snapshot("doc-a", "A", &["Body"]);
+    (cloud.inner.borrow_mut().workspace_docs)
+        .insert(key.clone(), vec![("doc-a".into(), "A".into(), page)]);
+    open_collab(&shell, &cloud, &members);
+    shell.update(|view, _, cx| {
+        view.select_cloud_workspace(key.0.clone(), key.1.clone(), "Team".into(), cx);
+    });
+    shell.update(|view, _, cx| {
+        assert!(view.state_mut().store.toggle_favorite("doc-a"));
+        view.load_workspace_members(true, cx);
+    });
+    shell.update(|view, _, cx| view.request_leave_workspace(cx));
+    let session = cloud.inner.borrow().workspace_sessions[&key].clone();
+    // The leave starts while a sync tick holds the session.
+    let held = session.lock().unwrap();
+    shell.update(|view, _, cx| {
+        view.resolve_leave_workspace(LeaveWorkspaceChoice::SaveLocalCopyThenLeave, cx);
+    });
+    for _ in 0..3 {
+        shell
+            .platform
+            .advance_clock(std::time::Duration::from_millis(16));
+        shell.run_parked();
+        assert!(cloud.inner.borrow().persisted_local_copies.is_empty());
+        assert!(members.inner.borrow().left_calls.is_empty());
+    }
+    drop(held);
+    shell
+        .platform
+        .advance_clock(std::time::Duration::from_millis(16));
+    shell.run_parked();
+    assert_eq!(cloud.inner.borrow().persisted_local_copies.len(), 1);
+    assert_eq!(members.inner.borrow().left_calls.as_slice(), [key]);
+}
+
+#[test]
 fn committed_leave_updates_only_the_departed_account_after_settings_close() {
     for switch in [false, true] {
         let shell = TestShell::new();

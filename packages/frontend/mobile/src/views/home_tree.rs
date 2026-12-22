@@ -421,7 +421,7 @@ impl MobileShellView {
             if let HomeRowAction::OpenDoc(id, _, _, Some(false)) = &row.action
                 && self.connection.is_some()
             {
-                let _ = self.hydrate_connected_doc(id, self.doc_edit_time_ms(now));
+                self.request_connected_page(id);
             }
             let changed = self.state.toggle_home_disclosure(row);
             if changed {
@@ -457,9 +457,13 @@ impl MobileShellView {
         #[cfg(not(target_family = "wasm"))]
         if let HomeAdd::LinkedDoc(id) = action
             && self.connection.is_some()
-            && let Err(affine_client::ClientError::DocumentLoading(_)) =
-                self.hydrate_connected_doc(id, time)
+            && !self.is_connected_page_ready(id)
         {
+            // The new page needs a place in its parent, so it waits for the parent.
+            let action = action.clone();
+            self.after_connected_page(id, move |shell, now| {
+                shell.create_home_row_doc(&action, now);
+            });
             return false;
         }
         let changed = if let Some(shared) = &self.workspace_bridge {
@@ -499,6 +503,29 @@ impl MobileShellView {
             read::BlockContent, refs::extract_outbound_doc_refs, session::PageDocSession,
             try_random_client_id,
         };
+        let parent_page = || {
+            let ws = self.state.active_workspace();
+            let record = ws.doc(parent)?;
+            let source = super::page_content::page_session(
+                try_random_client_id().ok()?,
+                &ws.scope.workspace_id,
+                record,
+                ws.doc_crdt_updates().get(parent).map(Vec::as_slice),
+            )?;
+            let base = source.page(parent)?.encode_update_v1().ok()?;
+            let mut page = PageDocSession::new(parent, try_random_client_id().ok()?).ok()?;
+            page.apply_remote_update_v1(&base).ok()?;
+            let root = page.read_page_snapshot().ok()?.root?;
+            let note = root
+                .walk()
+                .find(|node| matches!(node.content, BlockContent::Note { .. }))?
+                .id
+                .clone();
+            Some((page, note))
+        };
+        let Some((mut page, note)) = parent_page() else {
+            return false;
+        };
         let child = self
             .state
             .create_doc_with_placement(None, true, DirectKind::Home, now);
@@ -506,28 +533,10 @@ impl MobileShellView {
             return false;
         }
         let _ = (|| {
-            let ws = self.state.active_workspace();
-            let record = ws.doc(parent)?;
-            let actor = try_random_client_id().ok()?;
-            let mut source =
-                playground::room_client::DocState::new(&ws.scope.workspace_id, actor).ok()?;
-            super::page_editor::load_doc_into_playground_state(
-                &mut source,
-                &ws.scope.workspace_id,
-                record,
-                ws.doc_crdt_updates().get(parent).map(Vec::as_slice),
-            );
-            let base = source.workspace.page(parent)?.encode_update_v1().ok()?;
-            let mut page = PageDocSession::new(parent, try_random_client_id().ok()?).ok()?;
-            page.apply_remote_update_v1(&base).ok()?;
-            let root = page.read_page_snapshot().ok()?.root?;
-            let note = root
-                .walk()
-                .find(|node| matches!(node.content, BlockContent::Note { .. }))?;
             let block = crate::state_ops::random_entity_id("p").ok()?;
             affine_client::links::append_linked_doc(
                 &mut page,
-                &note.id,
+                &note,
                 &child,
                 &block,
                 time.max(0) as u64,

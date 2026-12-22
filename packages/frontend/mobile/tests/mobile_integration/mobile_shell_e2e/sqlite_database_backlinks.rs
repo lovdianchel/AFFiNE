@@ -161,14 +161,17 @@ async fn a_database_row_that_only_the_store_holds_shows_and_its_cell_edit_persis
         tokio::task::yield_now().await;
     }
 
-    // Its checkbox cell writes the page, which loads from the store first.
+    // Its checkbox cell writes the page after the page loads from the store.
     let activate = |id: &str| {
         let id = id.to_owned();
         update(&mut move |view, cx| view.perform_a11y_action(&id, MobileA11yAction::Activate, cx))
     };
     assert!(activate("mobile.sheet.doc_info.database.0"));
     assert!(activate("mobile.sheet.doc_info.database.0.cell.col-done"));
-    assert!(update(&mut |view, _| cached(view)));
+    while !update(&mut |view, _| cached(view)) {
+        assert!(Instant::now() < deadline, "timed out waiting for the page");
+        tokio::task::yield_now().await;
+    }
     assert!(update(&mut |view, _| {
         view.flush_connected_workspace(2_700).is_ok()
     }));

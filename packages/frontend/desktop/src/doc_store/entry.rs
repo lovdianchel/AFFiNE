@@ -135,6 +135,16 @@ impl LiveDocEntry {
         }
     }
 
+    /// Release the page body. The entry reads its content again before a view shows it.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn unload(&mut self) {
+        self.payload = DocPayload::Unloaded {
+            client_id: self.client_id(),
+        };
+        self.revision = 0;
+        self.hydration = DocHydrationState::Unchecked;
+    }
+
     /// Process-unique session instance ID (`>= 1` when loaded, `0` while unloaded).
     pub fn session_instance_id(&self) -> u64 {
         match &self.payload {

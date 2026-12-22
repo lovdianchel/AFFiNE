@@ -7,8 +7,8 @@ use y_octo::{
 };
 
 use super::{
-    DocClock, DocDiff, DocRecord, DocUpdate, SqliteDocStorage, millis_to_naive_utc,
-    pushed_clock::CommittedRow,
+    DocClock, DocDiff, DocRecord, DocUpdate, SqliteDocStorage, live_read::is_tombstoned_on_tx,
+    millis_to_naive_utc, pushed_clock::CommittedRow,
 };
 use crate::error::{StoreError, StoreResult};
 
@@ -295,16 +295,7 @@ impl SqliteDocStorage {
             }
         }
         if let [doc_id] = doc_ids[..] {
-            let is_tombstoned: bool = sqlx::query(
-                "SELECT EXISTS(SELECT 1 FROM peer_clocks WHERE doc_id = $1 AND peer IN ($2, $3))",
-            )
-            .bind(doc_id)
-            .bind(PENDING_REMOTE_DELETE_PEER)
-            .bind(LOCAL_DELETED_DOC_PEER)
-            .fetch_one(&mut **tx)
-            .await?
-            .try_get(0)?;
-            if is_tombstoned {
+            if is_tombstoned_on_tx(tx, doc_id).await? {
                 states.insert(doc_id, None);
             } else if let Some(row) = sqlx::query("SELECT timestamp FROM clocks WHERE doc_id = $1")
                 .bind(doc_id)
@@ -481,11 +472,20 @@ impl SqliteDocStorage {
         doc_id: &str,
     ) -> StoreResult<(Option<DocRecord>, Vec<DocUpdate>, Vec<i64>)> {
         let mut read_tx = self.pool.begin().await?;
+        let parts = Self::read_doc_parts_on_tx(&mut read_tx, doc_id).await?;
+        read_tx.commit().await?;
+        Ok(parts)
+    }
+
+    pub(super) async fn read_doc_parts_on_tx(
+        read_tx: &mut sqlx::Transaction<'_, Sqlite>,
+        doc_id: &str,
+    ) -> StoreResult<(Option<DocRecord>, Vec<DocUpdate>, Vec<i64>)> {
         let snapshot_row = sqlx::query(
             "SELECT doc_id, data AS bin, updated_at AS timestamp FROM snapshots WHERE doc_id = ?",
         )
         .bind(doc_id)
-        .fetch_optional(&mut *read_tx)
+        .fetch_optional(&mut **read_tx)
         .await?;
         let snapshot = snapshot_row.as_ref().map(row_to_doc_record).transpose()?;
         let update_rows = sqlx::query(
@@ -493,7 +493,7 @@ impl SqliteDocStorage {
              FROM updates WHERE doc_id = ? ORDER BY created_at ASC",
         )
         .bind(doc_id)
-        .fetch_all(&mut *read_tx)
+        .fetch_all(&mut **read_tx)
         .await?;
         let updates: Vec<DocUpdate> = update_rows
             .iter()
@@ -503,7 +503,6 @@ impl SqliteDocStorage {
             .iter()
             .map(|row| row.try_get(0))
             .collect::<Result<_, _>>()?;
-        read_tx.commit().await?;
         Ok((snapshot, updates, rowids))
     }
 
@@ -512,6 +511,14 @@ impl SqliteDocStorage {
     /// Safe on strictly read-only SQLite connections even when uncompacted `updates` rows exist.
     pub async fn get_doc_readonly(&self, doc_id: &str) -> StoreResult<Option<DocRecord>> {
         let (snapshot, updates, _) = self.read_snapshot_and_updates(doc_id).await?;
+        Self::merged_record(doc_id, snapshot, updates)
+    }
+
+    pub(super) fn merged_record(
+        doc_id: &str,
+        snapshot: Option<DocRecord>,
+        updates: Vec<DocUpdate>,
+    ) -> StoreResult<Option<DocRecord>> {
         if updates.is_empty() {
             return Ok(snapshot);
         }

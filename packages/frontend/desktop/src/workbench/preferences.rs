@@ -597,26 +597,42 @@ impl DesktopShellView {
         canonical
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Export the active workspace on this thread.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn export_active_workspace_backup(
         &mut self,
         cx: &mut ui::Context<Self>,
     ) -> anyhow::Result<crate::doc_store::WorkspaceBackup> {
+        let mut export = self.start_active_workspace_export(cx)?;
+        let blobs = self.start_active_workspace_files(&mut export);
+        export.into_backup(Some(&blobs), self.state.logical_clock_ms)
+    }
+
+    /// Copy the active workspace as the memory holds it, with the changes of the open editors.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start_active_workspace_export(
+        &mut self,
+        cx: &mut ui::Context<Self>,
+    ) -> anyhow::Result<crate::doc_store::WorkspaceExport> {
         self.sync_editors(cx);
-        let ws_id = self.state.store.active_workspace().id.clone();
-        let mut blobs = std::collections::BTreeMap::new();
-        if let Some(local) = &self.local {
-            for (key, bytes) in local.workspaces.store.load_blobs(&ws_id) {
-                blobs.insert(key, (*bytes).clone());
-            }
+        crate::doc_store::WorkspaceExport::start(&mut self.state.store)
+    }
+
+    /// Copy the files of the active workspace that the editors hold, and let `export` read the
+    /// stored files of a local workspace later. A cloud workspace has none in the local store.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start_active_workspace_files(
+        &self,
+        export: &mut crate::doc_store::WorkspaceExport,
+    ) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let ws = self.state.store.active_workspace();
+        if let Some(local) = &self.local
+            && ws.kind == crate::doc_store::WorkspaceKind::Local
+            && export.needs_local_files()
+        {
+            export.set_local_files(local.workspaces.store.blob_reader(&ws.id));
         }
-        for (key, bytes) in self.editor_host.workspace_blobs_snapshot(&ws_id) {
-            blobs.insert(key, bytes);
-        }
-        let now_ms = self.state.logical_clock_ms;
-        self.state
-            .store
-            .export_workspace_backup_with_blobs(&blobs, now_ms)
+        self.editor_host.workspace_blobs_snapshot(&ws.id)
     }
 }
 

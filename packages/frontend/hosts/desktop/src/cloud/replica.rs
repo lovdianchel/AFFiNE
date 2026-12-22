@@ -22,8 +22,8 @@ use std::{
 };
 
 use affine_client::{
-    ClientError, ClientResult, HostBridge, HostKind, SqliteSyncHost, SqliteWorkspaceStore,
-    WorkspaceSession, WorkspaceSyncProgress, WorkspaceSyncStatus,
+    ClientError, ClientResult, HostBridge, HostKind, LiveDocReader, SqliteSyncHost,
+    SqliteWorkspaceStore, WorkspaceSession, WorkspaceSyncProgress, WorkspaceSyncStatus,
     auth::TokenStamp,
     doc_sync::{SyncWake, WsEvent},
     remote::{BlobPort, OpaqueEventLink, OpaqueLinkGuard, RemoteError},
@@ -92,6 +92,9 @@ impl Drop for Unclaimed {
     }
 }
 
+/// Page cache of the read-only connection that opens pages for the windows, in KiB.
+const LIVE_READER_CACHE_KIB: u32 = 2_000;
+
 /// A tick result and the sync epoch that started the tick.
 type Tick = JoinHandle<(u64, ClientResult<Vec<PeerSyncEvent>>)>;
 
@@ -99,6 +102,8 @@ pub(crate) struct Replica {
     pub session: Arc<Mutex<WorkspaceSession>>,
     pub editor: PendingUpdates,
     store: Arc<SqliteWorkspaceStore>,
+    /// Opens pages for the windows while a tick holds the session.
+    reader: LiveDocReader,
     sync: SqliteSyncHost,
     sockets: Arc<Mutex<SocketHost>>,
     url: String,
@@ -243,10 +248,17 @@ impl Replica {
                 Ok::<_, ClientError>((store, session))
             })
         };
-        let (store, session) = task
+        let (store, mut session) = task
             .await
             .map_err(|error| ClientError::Store(error.to_string()))??;
         let store = store.claim();
+        let reader = if cfg!(unix) {
+            let path = store.storage().path();
+            LiveDocReader::new(path, LIVE_READER_CACHE_KIB, runtime.clone())
+        } else {
+            LiveDocReader::over_writer(&store, runtime.clone())
+        };
+        session.set_live_doc_reader(reader.clone());
         let sockets = Arc::new(Mutex::new(sockets));
         let url = socket_url(&scope.origin);
         let bridge: Arc<Mutex<dyn HostBridge + Send>> = sockets.clone();
@@ -262,6 +274,7 @@ impl Replica {
             session,
             editor: PendingUpdates::default(),
             store,
+            reader,
             sync,
             sockets,
             url,
@@ -343,7 +356,8 @@ impl Replica {
             .saturating_add(editor.len()))
     }
 
-    /// Collect monotonic doc revisions, pending blobs, and editor queue fingerprint for one replica.
+    /// Collect the counts of local changes of each document, pending blobs, and editor queue
+    /// fingerprint for one replica.
     pub(crate) fn collect_write_snapshot(
         &self,
         workspace_id: &str,
@@ -352,9 +366,9 @@ impl Replica {
         out.pending_count = out.pending_count.saturating_add(self.pending()?);
         let session = self.session.lock().map_err(lock_error)?;
         let editor = self.editor.lock().map_err(lock_error)?;
-        for (doc_id, rev) in session.open_doc_revisions() {
+        for (doc_id, writes) in session.local_write_seqs() {
             out.doc_revisions
-                .push((format!("{workspace_id}:{doc_id}"), rev));
+                .push((format!("{workspace_id}:{doc_id}"), writes));
         }
         for key in session.unpersisted_blob_keys() {
             out.pending_blobs.push(format!("{workspace_id}:{key}"));
@@ -482,6 +496,12 @@ impl Replica {
                         return Ok(Vec::new());
                     }
                     let result = (|| {
+                        // A page that a window shows stays open, also while its editor still
+                        // sends edits.
+                        session.set_pinned_open_docs(visible.iter().cloned());
+                        for doc_id in &visible {
+                            session.touch_open_doc(doc_id);
+                        }
                         merge_pending_updates(&editor, session, now_ms)?;
                         let addresses = visible
                             .iter()
@@ -514,6 +534,7 @@ impl Replica {
                             runtime
                                 .block_on(store.flush_session_mutations(session, None, now_ms))?;
                         }
+                        session.evict_idle_open_docs();
                         if delivered.is_err() && !synced.is_empty() {
                             project.store(true, Ordering::Release);
                         }
@@ -658,9 +679,12 @@ impl Replica {
     }
 
     fn close_store(&self) {
-        let store = self.store.clone();
+        let (store, reader) = (self.store.clone(), self.reader.clone());
         let _ = self.sync.save_local_with(move |runtime, _| {
-            runtime.block_on(store.close());
+            runtime.block_on(async {
+                reader.close().await;
+                store.close().await;
+            });
             Ok(())
         });
     }
@@ -694,8 +718,11 @@ impl Replica {
     /// the returned task before deleting the database files.
     pub(crate) fn abandon(self) -> JoinHandle<()> {
         lock(&self.sockets).close_all();
-        let store = self.store.clone();
-        self.runtime.spawn(async move { store.close().await })
+        let (store, reader) = (self.store.clone(), self.reader.clone());
+        self.runtime.spawn(async move {
+            reader.close().await;
+            store.close().await;
+        })
     }
 
     #[cfg(test)]

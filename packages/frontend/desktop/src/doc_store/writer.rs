@@ -7,6 +7,7 @@
 //! operations always see the edits made before them.
 
 use std::{
+    cell::Cell,
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
@@ -65,8 +66,17 @@ pub struct SessionWriter {
     last_ms: i64,
     /// The sync of a cloud workspace takes each queued edit at once.
     wake: Option<SyncWake>,
+    /// Whether the session has a document peer.
+    synced: Cell<bool>,
     awareness: Option<AwarenessWorkspace>,
     awareness_name: String,
+    /// The release mark of the session and the shown pages at the last check for cold pages.
+    #[cfg(not(target_family = "wasm"))]
+    released: Option<(u64, std::collections::BTreeSet<String>)>,
+    #[cfg(not(target_family = "wasm"))]
+    stored_reads: Option<super::stored_reads::StoredDocReads>,
+    #[cfg(not(target_family = "wasm"))]
+    copy_lease: Option<affine_client::LiveDocLease>,
 }
 
 impl SessionWriter {
@@ -76,10 +86,14 @@ impl SessionWriter {
         pending: PendingUpdates,
         now_ms: i64,
     ) -> Self {
-        let awareness = session
-            .lock()
-            .ok()
-            .and_then(|session| session.awareness_workspace());
+        let bound = session.lock().unwrap_or_else(|e| e.into_inner());
+        let awareness = bound.awareness_workspace();
+        let synced = Cell::new(bound.document_peer().is_some());
+        #[cfg(not(target_family = "wasm"))]
+        let stored_reads = super::stored_reads::StoredDocReads::new(&bound);
+        #[cfg(not(target_family = "wasm"))]
+        let copy_lease = bound.stored_copy_lease();
+        drop(bound);
         Self {
             workspace_id: workspace_id.into(),
             session,
@@ -87,9 +101,58 @@ impl SessionWriter {
             started: HashSet::new(),
             last_ms: now_ms.max(1),
             wake: None,
+            synced,
             awareness,
             awareness_name: String::new(),
+            #[cfg(not(target_family = "wasm"))]
+            released: None,
+            #[cfg(not(target_family = "wasm"))]
+            stored_reads,
+            #[cfg(not(target_family = "wasm"))]
+            copy_lease,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn session(&self) -> &Arc<Mutex<WorkspaceSession>> {
+        &self.session
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn stored_reads(&self) -> Option<&super::stored_reads::StoredDocReads> {
+        self.stored_reads.as_ref()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn copy_lease(&self) -> Option<&affine_client::LiveDocLease> {
+        self.copy_lease.as_ref()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn stored_reads_mut(&mut self) -> Option<&mut super::stored_reads::StoredDocReads> {
+        self.stored_reads.as_mut()
+    }
+
+    /// Whether a page can have become cold since the last call, for the pages in `shown`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn take_release(
+        &mut self,
+        mark: u64,
+        shown: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        let is_known = self
+            .released
+            .as_ref()
+            .is_some_and(|(last, pages)| *last == mark && pages == shown);
+        if !is_known {
+            self.released = Some((mark, shown.clone()));
+        }
+        !is_known
     }
 
     pub(crate) fn with_awareness_name(mut self, name: String) -> Self {
@@ -105,11 +168,15 @@ impl SessionWriter {
         Ok(session)
     }
 
-    /// Whether the session syncs with a document peer.
+    /// Whether the session syncs with a document peer. A session keeps its peer for good, so the
+    /// answer needs no wait for a sync tick that holds the session.
     fn syncs(&self) -> bool {
-        self.session
-            .lock()
-            .is_ok_and(|session| session.document_peer().is_some())
+        if !self.synced.get()
+            && let Ok(session) = self.session.try_lock()
+        {
+            self.synced.set(session.document_peer().is_some());
+        }
+        self.synced.get()
     }
 
     fn enqueue(&mut self, doc_id: &str, page: &PageDocSession, delta: Vec<u8>) {
@@ -283,6 +350,15 @@ impl DesktopDocStore {
                 writer.enqueue(doc_id, session, delta);
             }
         }
+    }
+
+    /// The documents with edits that the connected session has not taken yet.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn queued_edit_docs(&self) -> HashSet<String> {
+        self.writer.as_ref().map_or_else(HashSet::new, |writer| {
+            let pending = writer.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.iter().map(|(id, _)| id.clone()).collect()
+        })
     }
 
     /// Make the next write of `doc_id` carry its complete state to the connected session.

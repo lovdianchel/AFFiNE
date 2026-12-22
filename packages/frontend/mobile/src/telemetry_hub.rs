@@ -97,7 +97,7 @@ pub(crate) struct TelemetryHub {
     route: Option<(Scope, NavTarget)>,
     /// The sheet of the last `open` fact that no `close` fact followed.
     sheet: MobileSheet,
-    foreground: bool,
+    pub(crate) foreground: bool,
 }
 
 impl Default for TelemetryHub {

@@ -625,7 +625,50 @@ mod tests {
         node
     }
 
+    /// Whether the editor shows the page of the route and the mounted session holds that page.
+    fn page_is_ready(rt: &IosEditorRuntime) -> bool {
+        rt.app.update(|cx| {
+            let Some(id) = rt
+                .root
+                .editor(cx)
+                .and_then(|editor| editor.read(cx).active_doc_id().map(str::to_owned))
+            else {
+                return false;
+            };
+            rt.root.shell().is_none_or(|shell| {
+                shell
+                    .read_with(cx, |s, _| {
+                        s.workspace_bridge()
+                            .is_none_or(|bridge| bridge.session().is_doc_loaded(&id))
+                    })
+                    .unwrap_or(false)
+            })
+        })
+    }
+
+    /// Run the shell until the shown page has its stored content, then focus its text.
     fn focus_page_text(rt: &mut IosEditorRuntime) {
+        /// Far more frames than a load on a busy machine takes.
+        const MAX_FRAMES: usize = 200_000;
+        let ready = (0..MAX_FRAMES).any(|_| {
+            page_is_ready(rt) || {
+                let _ = rt.drain_tasks();
+                let _ = rt.render_frame(0.5);
+                std::thread::yield_now();
+                false
+            }
+        });
+        if !ready {
+            let state = rt.app.update(|cx| {
+                let editor = rt.root.editor(cx);
+                let shown = editor.and_then(|e| e.read(cx).active_doc_id().map(str::to_owned));
+                let shell = rt.root.shell().map(|shell| {
+                    shell.read_with(cx, |shell, _| format!("{:?}", shell.state.route))
+                });
+                format!("editor page {shown:?}, shell route {shell:?}")
+            });
+            panic!("the page is not ready after {MAX_FRAMES} frames: {state}");
+        }
         let _ = rt.app.update(|cx| {
             rt.view()
                 .update(cx, |v, w, cx| v.focus_first_text_block(w, cx))
@@ -778,6 +821,14 @@ mod tests {
         focus_page_text(rt);
         rt.insert_text(&text.encode_utf16().collect::<Vec<u16>>());
         back_to_home(rt);
+    }
+
+    /// Commit the edits of the shown workspace. A tick that a page load started can commit them
+    /// first, and then this flush writes no row. A failed write is negative.
+    fn commit_pages(rt: &mut IosEditorRuntime) {
+        let rows = rt.flush_shell_workspace();
+        assert!(rows >= 0, "the flush failed: {rows}");
+        assert_eq!(rt.flush_shell_workspace(), 0, "nothing stays pending");
     }
 
     /// Open the first page of Home and return its text.
@@ -1007,7 +1058,7 @@ mod tests {
         assert!(read_first_page(&mut writer, 1).contains("Welcome to AFFiNE"));
         write_page(&mut writer, 2, "First persisted body");
         write_page(&mut writer, 3, "Second persisted body");
-        assert!(writer.flush_shell_workspace() > 0);
+        commit_pages(&mut writer);
         drop(writer);
 
         let mut reader = open();
@@ -1096,8 +1147,7 @@ mod tests {
         });
         assert_eq!(a_cached, 0, "the switch frees the pages of A");
         write_page(&mut writer, 2, "Durable B");
-        assert!(writer.flush_shell_workspace() > 0, "flush commits page B");
-        assert_eq!(writer.flush_shell_workspace(), 0, "nothing stays pending");
+        commit_pages(&mut writer);
         drop(writer);
 
         // A restart mounts B, the workspace of the last session, and decodes no page.
@@ -1215,7 +1265,7 @@ mod tests {
         assert!(mount(&mut writer, &base, &["ws-link"], 10));
         let _ = writer.render_frame(0.1);
         write_page(&mut writer, 1, "Linked page");
-        assert!(writer.flush_shell_workspace() > 0);
+        commit_pages(&mut writer);
         let doc_id = with_shell(&mut writer, |s| {
             s.state.active_workspace().docs()[0].id.clone()
         });
@@ -1367,10 +1417,7 @@ mod tests {
         rt.sync_shell_workspace();
         assert_eq!(mounted_id(&rt).as_deref(), Some("cloud-notebook"));
         write_page(&mut rt, 1, "Cloud page");
-        assert!(
-            rt.flush_shell_workspace() > 0,
-            "the cloud page reaches SQLite"
-        );
+        commit_pages(&mut rt);
         drop(rt);
         // Two restarts before the catalog arrives show the local workspace and keep the choice.
         for now_ms in [30, 40] {

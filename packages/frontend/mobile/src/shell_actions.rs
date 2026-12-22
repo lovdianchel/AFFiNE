@@ -166,8 +166,18 @@ impl MobileShellView {
         Some(Ok(bridge))
     }
 
-    /// Single authoritative UI entry point for opening a document by `doc_id`.
+    /// Single authoritative UI entry point for opening a document by `doc_id`. In a connected
+    /// workspace the route changes at once and the page loads in the background.
     pub fn open_doc_action(&mut self, doc_id: &str, now_ms: i64) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.connection.is_some() {
+            if self.state.doc_by_id(doc_id).is_none() {
+                return false;
+            }
+            self.state.open_document(doc_id, self.state.last_now_ms);
+            self.show_connected_page();
+            return true;
+        }
         if let Some(shared) = &self.workspace_bridge {
             let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
             return bridge

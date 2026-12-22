@@ -174,6 +174,29 @@ impl StoreBackedDocDirectory {
         });
     }
 
+    /// Drop the decoded page of a closed document. The search snippet and the title mark stay.
+    pub(crate) fn evict_doc_snapshot(&self, doc_id: &str) {
+        let snapshot = match self.lock_page_cache().get_mut(doc_id) {
+            Some(entry) => {
+                let snapshot = entry.snapshot.take();
+                if entry.snippet.is_none() {
+                    entry.snippet = snapshot.as_deref().map(extract_snapshot_snippet);
+                }
+                snapshot
+            }
+            None => None,
+        };
+        drop(snapshot);
+    }
+
+    /// Number of documents whose decoded page is in memory.
+    pub fn cached_snapshot_count(&self) -> usize {
+        self.lock_page_cache()
+            .values()
+            .filter(|entry| entry.snapshot.is_some())
+            .count()
+    }
+
     /// Write the page title and edit time together. A cached title cannot suppress a new date.
     pub(crate) fn sync_page_meta_if_present(
         &self,
@@ -288,6 +311,11 @@ impl StoreBackedDocDirectory {
 
     pub fn lock_directory(&self) -> MutexGuard<'_, WorkspaceDirectory> {
         self.directory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "cloud-sync")]
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.now_ms
     }
 
     pub fn set_now_ms(&mut self, now_ms: i64) {
@@ -1384,7 +1412,7 @@ mod tests {
         {
             let mut unopened = PageDocSession::new("unopened-doc", 12).unwrap();
             unopened.apply_remote_update_v1(&base).unwrap();
-            session.seed_unpushed_subdoc_baseline("unopened-doc".to_string(), unopened);
+            session.register_unopened_unpushed_doc("unopened-doc".to_string(), unopened);
             assert!(
                 session
                     .merge_local_doc_update("unopened-doc", &edit1, 2_005)

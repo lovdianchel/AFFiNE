@@ -72,6 +72,12 @@ pub(crate) fn render_pane_content(
                 store,
                 cx,
             ) else {
+                // The read of the local database takes a frame or two: no text flashes for it. The
+                // canvas holds no editor, so nothing can edit the page before it is there.
+                #[cfg(not(target_family = "wasm"))]
+                if store.is_reading_stored_doc(&doc_id) {
+                    return div().size_full().bg(palette.bg_canvas).into_any_element();
+                }
                 let is_loading = store.get_doc(&doc_id).is_some_and(|e| e.is_loading());
                 return ViewElement::new(PaneStatusMessage {
                     is_loading,

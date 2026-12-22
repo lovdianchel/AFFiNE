@@ -131,13 +131,9 @@ impl MobileAppState {
             return None;
         }
         let editor = match column.column_type.as_str() {
+            // The write inverts the value of its turn: an earlier tap can still wait.
             "checkbox" => {
-                let checked = value.as_bool().unwrap_or(false);
-                return Some((
-                    row.clone(),
-                    cell.column,
-                    DatabaseCellEdit::Value(DatabaseCellSpec::Bool(!checked)),
-                ));
+                return Some((row.clone(), cell.column, DatabaseCellEdit::ToggleCheckbox));
             }
             "progress" => return None,
             "date" => CellEditor::Date {
@@ -173,12 +169,15 @@ impl MobileAppState {
     }
 
     /// The edit that sets the `progress` cell `column` of database row `index` to `percent`,
-    /// clamped to `0..=100`, when the row takes an edit and the value changes.
+    /// clamped to `0..=100`, when the row takes an edit and the value changes. A document that
+    /// `is_pending` names can still get an earlier write that the sheet does not show, so there
+    /// the shown value counts as a change too.
     pub(crate) fn database_progress_edit(
         &self,
         index: usize,
         column: &str,
         percent: i64,
+        is_pending: impl Fn(&str) -> bool,
     ) -> Option<CellWrite> {
         let info = self.page_session.doc_info.as_ref()?;
         let cell = CellRef {
@@ -189,7 +188,7 @@ impl MobileAppState {
         let percent = percent.clamp(0, 100);
         (column.column_type == "progress"
             && self.can_edit_database_row(row)
-            && value.as_i64() != Some(percent))
+            && (value.as_i64() != Some(percent) || is_pending(&row.doc_id)))
         .then(|| {
             (
                 row.clone(),

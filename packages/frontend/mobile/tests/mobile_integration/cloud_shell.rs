@@ -4371,12 +4371,31 @@ async fn disconnect_returns_a_blob_write_error_and_keeps_the_blob_for_retry() {
             v.state
                 .active_workspace_mut()
                 .put_local_blob(KEY, "image/png", ONE_PIXEL_PNG.to_vec());
-            let error = v.disconnect_workspace(1_300).unwrap_err().to_string();
-            assert!(error.contains("database is locked"), "{error}");
-            assert!(v.workspace_bridge().is_some());
         })
     })
     .unwrap();
+    // The shown page starts a load and a sync tick, and a detach is refused until both end.
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            platform.run_until_parked();
+            let error = app
+                .update(|cx| {
+                    view.update(cx, |v, _, _| {
+                        let error = v.disconnect_workspace(1_300).unwrap_err().to_string();
+                        assert!(v.workspace_bridge().is_some());
+                        error
+                    })
+                })
+                .unwrap();
+            if !error.contains("workspace sync is in progress") {
+                break error;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the page load and its sync tick must end");
+    assert!(error.contains("database is locked"), "{error}");
     assert!(store.get_blob(KEY).await.unwrap().is_none());
     write_lock.release().await.unwrap();
 

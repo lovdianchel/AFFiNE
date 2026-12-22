@@ -137,7 +137,9 @@ impl MobileShellView {
     ) -> bool {
         self.commit_doc_property_field(now_ms);
         self.state
-            .database_progress_edit(index, column, percent)
+            .database_progress_edit(index, column, percent, |doc_id| {
+                self.has_pending_page(doc_id)
+            })
             .is_some_and(|(row, column, edit)| {
                 self.write_database_cell(&row, &column, edit, now_ms)
             })
@@ -145,8 +147,9 @@ impl MobileShellView {
 
     /// Write `edit` to cell `column` of `row` in the document of the row as one atomic CRDT
     /// transaction, through the cached document state that the bridge commits like an editor
-    /// edit. The shell keeps no undo history for that document. A document that only the store
-    /// holds loads first. Returns whether the document changed.
+    /// edit. The shell keeps no undo history for that document. A document that the session does
+    /// not hold yet loads in the background, and its writes follow the load in the order of the
+    /// user. Returns whether the document changed or waits for its load.
     pub(crate) fn write_database_cell(
         &mut self,
         row: &DatabaseBacklinkRow,
@@ -157,16 +160,40 @@ impl MobileShellView {
         if !self.state.can_edit_database_row(row) {
             return false;
         }
-        let edit_ms = self.doc_edit_time_ms(now_ms);
         #[cfg(not(target_family = "wasm"))]
-        if !self
-            .state
-            .active_workspace()
-            .doc_crdt_updates()
-            .contains_key(&row.doc_id)
+        if self.connection.is_some()
+            && (self.has_pending_page(&row.doc_id)
+                || (self.state.active_workspace())
+                    .doc_crdt_revision(&row.doc_id)
+                    .is_none())
         {
-            self.cache_connected_doc(&row.doc_id, edit_ms);
+            let (row, column) = (row.clone(), column.to_owned());
+            let doc_id = row.doc_id.clone();
+            return self.after_connected_page(&doc_id, move |shell, now_ms| {
+                shell.commit_database_cell(&row, &column, edit, now_ms);
+            });
         }
+        self.commit_database_cell(row, column, edit, now_ms)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn has_pending_page(&self, _: &str) -> bool {
+        false
+    }
+
+    /// Write `edit` to a document that the shell holds. Only [`Self::write_database_cell`] calls
+    /// it, at once or when the turn of a waiting write comes.
+    fn commit_database_cell(
+        &mut self,
+        row: &DatabaseBacklinkRow,
+        column: &str,
+        edit: DatabaseCellEdit,
+        now_ms: f64,
+    ) -> bool {
+        if !self.state.can_edit_database_row(row) {
+            return false;
+        }
+        let edit_ms = self.doc_edit_time_ms(now_ms);
         let Some(update) = self
             .state
             .active_workspace()

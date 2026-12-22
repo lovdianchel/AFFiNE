@@ -105,10 +105,11 @@ pub use server::{
     validate_server_endpoint,
 };
 pub use session::{WorkspaceSession, WorkspaceSyncStatus};
+pub use session_ops::{DEFAULT_MAX_OPEN_DOCS, DocInstanceGen, EvictedOpenDocs};
 #[cfg(feature = "cloud-sync")]
 pub use space_sync::WorkspaceSyncProgress;
 #[cfg(not(target_family = "wasm"))]
-pub use sqlite_session::SqliteWorkspaceStore;
+pub use sqlite_session::{LiveDocLease, LiveDocReader, SqliteWorkspaceStore, StoredDocRead};
 
 /// Unified error type for the L3 client domain crate.
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -175,6 +176,10 @@ pub enum ClientError {
 
     #[error("store error: {0}")]
     Store(String),
+
+    /// The first part of a remote update applied, and the step budget ended before the rest.
+    #[error("remote update is not complete: {0}")]
+    UpdateUnfinished(String),
 
     #[error("serialization error: {0}")]
     Serialization(String),

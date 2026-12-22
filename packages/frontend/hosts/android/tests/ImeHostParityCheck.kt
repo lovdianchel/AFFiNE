@@ -487,6 +487,12 @@ private fun shellAccessibilityTextChecks() {
   }
 }
 
+/** An export of the `host-jni` build only. */
+object ShellWork {
+  /** Whether a commit or a page load of the mounted workspace runs. */
+  external fun nativeHasPendingWork(handle: Long): Boolean
+}
+
 fun main() {
   imeSyncActionChecks()
   documentSelectionHandleGeometryChecks()
@@ -3946,22 +3952,52 @@ fun main() {
   //     InputConnection -> back unwind -> SQLite flush and cold reopen.
   val shellBase = File(System.getProperty("java.io.tmpdir"), "affine-shell-${System.nanoTime()}")
   try {
+    // The constructor of the SDK jar throws. Off Android the host only checks that the surface is
+    // not null.
+    val headlessSurface = Class.forName("sun.misc.Unsafe").run {
+      val unsafe = getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+      getMethod("allocateInstance", Class::class.java)
+        .invoke(unsafe, android.view.Surface::class.java) as android.view.Surface
+    }
     fun openShell(): Long {
       val h = NativeBridge.nativeCreateShellHost("en-US", 1_764_000_000_000L, 480, false)
       checkEq(h != 0L, true, "seq33 nativeCreateShellHost returned non-zero handle")
+      // A frame tick renders only on a configured surface. This one has the size and density that
+      // the host starts with.
+      NativeBridge.nativeOnSurfaceCreated(h, headlessSurface)
+      NativeBridge.nativeOnSurfaceInsetsPx(h, 0, 0, 0, 0, 0, 2.625f)
+      NativeBridge.nativeOnSurfaceChanged(h, 1, 1082, 2402)
       return h
     }
-    fun shellTap(h: Long, id: Long, prefix: String) {
+    fun shellNode(h: Long, prefix: String): List<Float>? {
       val json = NativeBridge.nativeShellAccessibilityJson(h)
         ?: throw AssertionError("seq33 shell must publish an accessibility tree")
       val num = "(-?[0-9.eE+-]+)"
-      val node = Regex(
+      return Regex(
         "\"id\":\"(" + Regex.escape(prefix) + "[^\"]*)\".*?\"bounds\":\\{\"x\":$num,\"y\":$num,\"width\":$num,\"height\":$num\\}",
       ).findAll(json)
         .map { m -> m.groupValues.drop(2).map { it.toFloat() } }
         .filter { it[2] > 0f && it[3] > 0f }
         .minByOrNull { it[1] }
-        ?: throw AssertionError("seq33 shell node $prefix must have bounds")
+    }
+    // Draws frames until `read` has a value. Workers read stored pages and commit edits, and
+    // `nativeNextTimerDelayMs` runs their answers.
+    fun <T : Any> waitFor(h: Long, frameNanos: Long, what: String, read: () -> T?): T {
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+      while (true) {
+        read()?.let { return it }
+        checkEq(System.nanoTime() < deadline, true, "seq33 $what in 10 s")
+        NativeBridge.nativeNextTimerDelayMs(h)
+        NativeBridge.nativeOnFrameTick(h, frameNanos)
+        Thread.yield()
+      }
+    }
+    fun shellTap(h: Long, id: Long, prefix: String) {
+      val node = if (prefix.startsWith("mobile.page.block.")) {
+        waitFor(h, id * 16_000_000L - 1L, "shell node $prefix must show") { shellNode(h, prefix) }
+      } else {
+        shellNode(h, prefix) ?: throw AssertionError("seq33 shell node $prefix must have bounds")
+      }
       val x = node[0] + node[2] / 2f
       val y = node[1] + node[3] / 2f
       val tapStartMs = id * 1000L
@@ -4036,6 +4072,16 @@ fun main() {
           NativeBridge.nativeIngestSharedItems(h, target.storageKey, "", 1_764_000_000_010L, target.scope)
         },
       )
+      // The shell refuses a share while a commit or a page load runs. New work starts only in
+      // `nativeNextTimerDelayMs` and in a frame, so none can start before the one `drain`.
+      fun drainOne(what: String) {
+        NativeBridge.nativeNextTimerDelayMs(h)
+        NativeBridge.nativeOnFrameTick(h, 1L)
+        waitFor(h, 1L, "the shell must be idle before $what") {
+          true.takeIf { !ShellWork.nativeHasPendingWork(h) }
+        }
+        checkEq(drain(), 1, "seq33 $what")
+      }
       fun stage(batchId: String, text: String) {
         AuthSessionStore(base.absolutePath).getOrCreateInstallationId()
         val batch = inbox.writeBatchWithStats(
@@ -4050,7 +4096,7 @@ fun main() {
         val original = manifest.readBytes()
         val target = state.shareTarget(h, base.absolutePath, inbox.listPendingBatches().single().scope)
           as ShareIntentBridge.ShareDrainTarget.DurableWorkspace
-        checkEq(drain(), 1, "seq33 ingest $batchId into SQLite")
+        drainOne("ingest $batchId into SQLite")
         checkEq(NativeBridge.nativeShareIsDurablyCommitted(h, target.storageKey, "$batchId-0"), true, "seq33 receipt for $batchId")
         checkEq(inbox.hasPendingManifests(), false, "seq33 remove $batchId after the receipt")
         checkEq(NativeBridge.nativeSharePendingCount(h), 0, "seq33 no pending items after $batchId")
@@ -4444,7 +4490,7 @@ fun main() {
         event(early, "active")
         checkEq(shares.drain(), 0, "seq33 same person in a new session")
         shares.stage("after-login", "NewSession")
-        checkEq(shares.drain(), 1, "seq33 new session accepts only its own share")
+        shares.drainOne("new session accepts only its own share")
         checkEq(NativeBridge.nativeShareIsDurablyCommitted(early, workspaceKey, "after-login-0"), true, "seq33 new receipt")
         checkEq(NativeBridge.nativeShareIsDurablyCommitted(early, workspaceKey, item.id), false, "seq33 no old receipt")
         checkEq(shares.inbox.listPendingBatches(), listOf(batch), "seq33 keep the old manifest unchanged")
@@ -4540,7 +4586,7 @@ fun main() {
         checkEq(state.shareTarget(partial, freshDir.absolutePath, scope), pendingTarget,
           "seq33 missing or invalid scope stays pending while B is missing")
       }
-      checkEq(shares.drain(), 1, "seq33 A accepts a new share while B is missing")
+      shares.drainOne("A accepts a new share while B is missing")
       checkEq(NativeBridge.nativeShareIsDurablyCommitted(partial, mountedKey, "partial-mounted-0"),
         true, "seq33 durable receipt in A while B is missing")
       checkEq(shares.inbox.hasPendingManifests(), false, "seq33 remove the original after receipt")
@@ -4567,7 +4613,11 @@ fun main() {
       checkEq(shares.inbox.hasPendingManifests(), false, "seq33 no payload writes before the worker runs")
       checkEq(NativeBridge.nativeShellOpenUrl(partial, "affine://workspace/$otherId/$otherDoc"), true,
         "seq33 B appears in the same running shell")
-      NativeBridge.nativeOnFrameTick(partial, 400_000_000L)
+      // The shell switches to B after the commit of A that is in progress.
+      waitFor(partial, 400_000_000L, "B page must show") {
+        NativeBridge.nativeGetActivePageSnapshotJson(partial)
+          ?.takeIf { NativeBridge.nativeExtractJsonStringField(it, "docId") == otherDoc }
+      }
       shellTap(partial, 26, "mobile.page.block.")
       checkEq(NativeBridge.nativeGetUtf16Text(partial), "OtherBody", "seq33 B opens the recovered page")
       val scopeB = checkNotNull(NativeBridge.nativeIncomingShareScope(freshDir.absolutePath))
@@ -4576,7 +4626,7 @@ fun main() {
       pending.forEach { it.run() }
       checkEq(shares.inbox.listPendingBatches().associate { it.batchId to it.scope },
         mapOf("blocked" to scopeA, "queued" to scopeA, "current" to scopeB), "seq33 capture before scheduling")
-      checkEq(shares.drain(), 1, "seq33 only the B batch can import")
+      shares.drainOne("only the B batch can import")
       checkEq(shares.inbox.listPendingBatches().map { it.batchId }.toSet(), setOf("blocked", "queued"),
         "seq33 A originals remain on disk")
       checkEq(NativeBridge.nativeShareIsDurablyCommitted(partial, "workspace:local:$otherId", "current-0"),

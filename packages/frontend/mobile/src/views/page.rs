@@ -14,7 +14,7 @@ use crate::{
     contributions::{
         DocScope, HeaderAction, HeaderActionSurface, KeyboardToolbarAction, MobileEditorAction,
     },
-    state::{MobileAppState, MobileBackCoordinator, MobileSheet, avatar_initials},
+    state::{MobileAppState, MobileBackCoordinator, MobileSheet, PageLoad, avatar_initials},
 };
 
 use super::{
@@ -639,6 +639,8 @@ pub(super) fn render_page(
                 .size_full(),
             )
             .child(editor.cached(StyleRefinement::default().size_full()));
+    } else {
+        editor_host = editor_host.child(page_placeholder(state, doc_id, palette, locale));
     }
     if !in_trash
         && !state.page_readonly(doc_id)
@@ -673,6 +675,58 @@ pub(super) fn render_page(
     page_col
         .children(in_trash.then_some(chrome_strip))
         .child(editor_host)
+}
+
+/// The place of the editor while `doc_id` has no content to show. It takes no input. A page
+/// that the store is still reading stays blank.
+fn page_placeholder(
+    state: &MobileAppState,
+    doc_id: &str,
+    palette: MobilePalette,
+    locale: Locale,
+) -> impl IntoElement {
+    let ws = state.active_workspace();
+    // Content that no editor accepts is damaged.
+    let damaged = ws.doc_crdt_revision(doc_id).map(|_| PageLoad::Failed);
+    let (title, body) = match ws.page_load(doc_id).or(damaged) {
+        None => (None, None),
+        Some(PageLoad::Loading) => (None, Some(Key::MobileCollabReaderLoading)),
+        Some(PageLoad::Missing) => (
+            Some(Key::MobileShellDocNotFoundTitle),
+            Some(Key::MobileShellDocNotFoundBody),
+        ),
+        Some(PageLoad::Failed) => (
+            Some(Key::MobileCollabReaderUnavailableTitle),
+            Some(Key::MobileCollabReaderUnavailableBody),
+        ),
+    };
+    let font_scale = state.font_scale.max(0.5);
+    div()
+        .id("mobile.page.placeholder")
+        .snapshot(
+            ui::snap_id!("mobile.page.placeholder"),
+            Some(ui::snap_id!("mobile.shell.root")),
+        )
+        .flex_1()
+        .min_h(px(0.0))
+        .p(px(24.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.0))
+        .children(title.map(|title| {
+            div()
+                .text_size(px(18.0 * font_scale))
+                .text_color(palette.text_primary)
+                .child(title.t(locale))
+        }))
+        .children(body.map(|body| {
+            div()
+                .text_size(px(13.0 * font_scale))
+                .text_color(palette.text_secondary)
+                .child(body.t(locale))
+        }))
 }
 
 #[cfg(test)]

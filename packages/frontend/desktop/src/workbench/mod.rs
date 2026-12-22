@@ -30,6 +30,8 @@ mod sidebar_resize_tests;
 #[cfg(test)]
 pub(crate) mod sidebar_retention_tests;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use local_workspace::StoredBlobReader;
 pub(crate) use local_workspace::StoredBlobs;
 pub use local_workspace::{LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces};
 pub use registry::LOCAL_REGISTRY_WORKSPACE_ID;

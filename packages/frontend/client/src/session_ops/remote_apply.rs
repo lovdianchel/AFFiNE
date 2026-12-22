@@ -6,22 +6,40 @@ use affine_store::workspace_db::PendingDocUpdate;
 use affine_store::workspace_db::TableDocId;
 #[cfg(any(feature = "cloud-sync", test))]
 use blocksuite_editor::EditorDocId;
+#[cfg(any(feature = "cloud-sync", test))]
+use blocksuite_playground_doc::DocError;
 
 #[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
-use crate::doc_sync::{is_non_empty_update, parse_table_doc_id};
+use crate::doc_sync::is_non_empty_update;
+use crate::doc_sync::parse_table_doc_id;
 use crate::session::WorkspaceSession;
 #[cfg(any(feature = "cloud-sync", test))]
 use crate::{
     ClientError, ClientResult,
-    session::{
-        MAX_EVICTED_REMOTE_DOCS, MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS,
-        UnhydratedDelta,
-    },
+    session::{MAX_EVICTED_REMOTE_DOCS, MAX_UNVERIFIED_REMOTE_BYTES, MAX_UNVERIFIED_REMOTE_DOCS},
 };
 use crate::{
-    session::{UnhydratedDeltaOrigin, rotate_page_client_if_required},
+    session::{UnhydratedDelta, UnhydratedDeltaOrigin, rotate_page_client_if_required},
     session_ops::RowStamp,
 };
+
+/// The text of `y_octo::JwstCodecError` for which `is_integration_step_budget` is true.
+#[cfg(any(feature = "cloud-sync", test))]
+const STEP_BUDGET_TEXT: &str = "exceeds integration step budget";
+
+/// The error of a remote page update that applied `commits` before it failed.
+#[cfg(any(feature = "cloud-sync", test))]
+pub(crate) fn page_apply_error<M>(
+    error: &DocError,
+    commits: &[blocksuite_playground_doc::crdt_v1::SessionCommit<M>],
+) -> ClientError {
+    match error {
+        DocError::Codec(codec) if codec.is_integration_step_budget() && !commits.is_empty() => {
+            ClientError::UpdateUnfinished(error.to_string())
+        }
+        _ => ClientError::Store(error.to_string()),
+    }
+}
 
 impl WorkspaceSession {
     #[cfg(not(target_family = "wasm"))]
@@ -31,8 +49,8 @@ impl WorkspaceSession {
             .is_some_and(|deltas| !deltas.is_empty())
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn seed_disk_baseline_docs(&mut self, doc_ids: impl IntoIterator<Item = String>) {
+    /// Record pages that the durable store of the host holds. Root and table documents stay out.
+    pub fn seed_disk_baseline_docs(&mut self, doc_ids: impl IntoIterator<Item = String>) {
         for doc_id in doc_ids {
             if !self.doc_sync.is_permanently_deleted(&doc_id)
                 && doc_id != self.space_id
@@ -59,6 +77,8 @@ impl WorkspaceSession {
             })
     }
 
+    /// Apply the staged changes of `doc_id` to `page` in order. A local change that does not
+    /// apply stays staged, and the time of the first failure tells the caller to reconcile.
     pub(crate) fn replay_and_drain_unhydrated_deltas(
         &mut self,
         doc_id: &str,
@@ -66,7 +86,8 @@ impl WorkspaceSession {
     ) -> Option<i64> {
         let deltas = self.unhydrated_pending_deltas.remove(doc_id)?;
         let remote_budget = self.remote_integration_max_steps();
-        let mut first_remote_err_ts: Option<i64> = None;
+        let mut first_err_ts: Option<i64> = None;
+        let mut failed_local: Vec<UnhydratedDelta> = Vec::new();
         for delta in deltas {
             if delta.update.is_empty() || delta.update == [0, 0] {
                 continue;
@@ -100,7 +121,7 @@ impl WorkspaceSession {
                         }
                     }
                     Err(_) => {
-                        first_remote_err_ts.get_or_insert(delta.timestamp_ms.unwrap_or(0));
+                        first_err_ts.get_or_insert(delta.timestamp_ms.unwrap_or(0));
                         let partial = page.drain_unclaimed_commits();
                         if !partial.commits.is_empty() {
                             let _ = rotate_page_client_if_required(page);
@@ -140,9 +161,16 @@ impl WorkspaceSession {
                 }
             } else if page.apply_remote_update_v1(&delta.update).is_ok() {
                 let _ = rotate_page_client_if_required(page);
+            } else {
+                first_err_ts.get_or_insert(delta.timestamp_ms.unwrap_or(0));
+                failed_local.push(delta);
             }
         }
-        first_remote_err_ts
+        if !failed_local.is_empty() {
+            self.unhydrated_pending_deltas
+                .insert(doc_id.to_owned(), failed_local);
+        }
+        first_err_ts
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -309,7 +337,13 @@ impl WorkspaceSession {
                         .db_mut()
                         .drain_unclaimed_root_commits()?;
                     self.persist_and_broadcast_commits(doc_id, &partial, now_ms);
-                    Err(err.into())
+                    // The store keeps only the text of the codec error.
+                    let text = err.to_string();
+                    Err(if text.contains(STEP_BUDGET_TEXT) && !partial.is_empty() {
+                        ClientError::UpdateUnfinished(text)
+                    } else {
+                        err.into()
+                    })
                 }
             };
         }
@@ -350,7 +384,7 @@ impl WorkspaceSession {
                         }
                     }
                     self.persist_and_broadcast_commits(doc_id, &partial.commits, now_ms);
-                    Err(ClientError::Store(err.to_string()))
+                    Err(page_apply_error(&err, &partial.commits))
                 }
             }
         } else if let Some(page) = self.unopened_unpushed_docs.get_mut(doc_id) {
@@ -370,7 +404,7 @@ impl WorkspaceSession {
                         let _ = rotate_page_client_if_required(page);
                     }
                     self.persist_and_broadcast_commits(doc_id, &partial.commits, now_ms);
-                    Err(ClientError::Store(err.to_string()))
+                    Err(page_apply_error(&err, &partial.commits))
                 }
             }
         } else if self.has_disk_baseline(doc_id) || self.has_local_unhydrated_deltas(doc_id) {
@@ -563,11 +597,11 @@ impl WorkspaceSession {
                         );
                         Ok(true)
                     }
-                    Err((err, partial)) => {
-                        if let Some(bytes) = partial {
-                            self.push_remote_persist_update(doc_id, &bytes, now_ms);
-                        }
-                        Err(err.into())
+                    Err((err, None)) => Err(err.into()),
+                    // The store returns an applied part only when the step budget ended.
+                    Err((err, Some(applied))) => {
+                        self.push_remote_persist_update(doc_id, &applied, now_ms);
+                        Err(ClientError::UpdateUnfinished(err.to_string()))
                     }
                 }
             }
@@ -582,11 +616,11 @@ impl WorkspaceSession {
                         self.push_remote_persist_update(doc_id, update_v1, now_ms);
                         Ok(true)
                     }
-                    Err((err, partial)) => {
-                        if let Some(bytes) = partial {
-                            self.push_remote_persist_update(doc_id, &bytes, now_ms);
-                        }
-                        Err(err.into())
+                    Err((err, None)) => Err(err.into()),
+                    // The store returns an applied part only when the step budget ended.
+                    Err((err, Some(applied))) => {
+                        self.push_remote_persist_update(doc_id, &applied, now_ms);
+                        Err(ClientError::UpdateUnfinished(err.to_string()))
                     }
                 }
             }
@@ -612,7 +646,7 @@ mod tests {
     };
     use y_octo::StateVector;
 
-    use crate::{EditorDocMode, HostKind, WorkspaceSession};
+    use crate::{ClientError, EditorDocMode, HostKind, WorkspaceSession};
 
     fn make_session() -> (WorkspaceSession, String) {
         let mut session = WorkspaceSession::new(
@@ -969,11 +1003,10 @@ mod tests {
             .expect("encode root");
 
         session.set_remote_integration_max_steps(15);
-        assert!(
-            session
-                .apply_remote_update_bytes(&root_id, &remote_root_v1, 2_000)
-                .is_err()
-        );
+        assert!(matches!(
+            session.apply_remote_update_bytes(&root_id, &remote_root_v1, 2_000),
+            Err(ClientError::UpdateUnfinished(_))
+        ));
         assert!(
             !session.drain_persist_updates().is_empty(),
             "truncated remote root update must persist drained commits"
@@ -1004,11 +1037,10 @@ mod tests {
             .encode_update_v1()
             .expect("encode folders");
 
-        assert!(
-            session
-                .apply_remote_update_bytes(&folders_doc_id, &remote_folders_v1, 2_001)
-                .is_err()
-        );
+        assert!(matches!(
+            session.apply_remote_update_bytes(&folders_doc_id, &remote_folders_v1, 2_001),
+            Err(ClientError::UpdateUnfinished(_))
+        ));
         assert!(
             !session.drain_persist_updates().is_empty(),
             "truncated remote table update must persist its committed prefix"

@@ -339,7 +339,7 @@ impl DesktopEditorHost {
             mounted.seen_blob_seq = blobs.last_seq();
         }
         if changes.is_empty() {
-            self.take_fetched_blobs(store);
+            self.take_or_request_fetched_blobs(store);
             return self.broadcast_blobs(Some(store), cx);
         }
 
@@ -370,7 +370,7 @@ impl DesktopEditorHost {
             }
             blobs.put(source, bytes);
         }
-        self.take_fetched_blobs(store);
+        self.take_or_request_fetched_blobs(store);
         self.broadcast_blobs(Some(store), cx)
     }
 
@@ -381,28 +381,40 @@ impl DesktopEditorHost {
         cx: &mut Context<DesktopShellView>,
     ) -> bool {
         self.sync_pinned_blobs(store);
-        self.take_fetched_blobs(store) && self.broadcast_blobs(Some(store), cx)
+        self.take_fetched_blobs(store) == Some(true) && self.broadcast_blobs(Some(store), cx)
+    }
+
+    /// Take the fetched blobs, or wake the replica clock to take them after a running tick.
+    fn take_or_request_fetched_blobs(&mut self, store: &DesktopDocStore) {
+        if self.take_fetched_blobs(store).is_none()
+            && let Some(wake) = &store.replica_wake
+        {
+            wake.wake();
+        }
     }
 
     /// Put the fetched blobs of the active workspace in its cache with their shared bytes and
-    /// drop any keys evicted by the session's byte-budget LRU.
-    fn take_fetched_blobs(&mut self, store: &DesktopDocStore) -> bool {
+    /// drop any keys evicted by the session's byte-budget LRU. Returns whether the cache changed,
+    /// or `None` while another thread holds the session.
+    fn take_fetched_blobs(&mut self, store: &DesktopDocStore) -> Option<bool> {
         let workspace = &store.active_workspace().id;
         let Some((bound, _)) = store.synced_session(workspace) else {
-            return false;
+            return Some(false);
         };
-        let Ok(session) = bound.lock() else {
-            return false;
+        // A native replica holds the lock while it writes SQLite. A page switch does not wait for
+        // it: the replica clock takes the blobs as soon as the lock is free.
+        let Ok(session) = bound.try_lock() else {
+            return None;
         };
         let revision = session.fetched_blob_revision();
         if revision == 0 && !self.workspace_blobs.contains_key(workspace) {
-            return false;
+            return Some(false);
         }
         let cache = self.workspace_blobs.entry(workspace.clone()).or_default();
         if cache.fetched.as_ref().is_some_and(|(session, seen)| {
             session.as_ptr() == Arc::as_ptr(&bound) && *seen == revision
         }) {
-            return false;
+            return Some(false);
         }
         cache.fetched = Some((Arc::downgrade(&bound), revision));
         let before = cache.revision;
@@ -441,7 +453,7 @@ impl DesktopEditorHost {
             cache.failed = next_failed;
             cache.revision += 1;
         }
-        cache.revision != before
+        Some(cache.revision != before)
     }
 
     fn broadcast_blobs(

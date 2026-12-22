@@ -1,7 +1,7 @@
 //! Drive the host replicas of cloud workspaces on the UI scheduler clock and project the bound
 //! replica into the shell.
 
-use std::time::Duration;
+use std::{sync::TryLockError, time::Duration};
 
 use affine_client::{auth::AccountAccess, doc_sync::SyncWake};
 use affine_store::{
@@ -28,7 +28,22 @@ const WAKE_SPACING: Duration = Duration::from_millis(16);
 pub(crate) struct ProjectedRevisions {
     shell_id: String,
     root: Option<(u64, Vec<Option<u64>>)>,
-    docs: std::collections::BTreeMap<String, u64>,
+    docs: std::collections::BTreeMap<String, (u64, u64)>,
+}
+
+/// The outcome of one projection of the bound replica into the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Projection {
+    /// A sync tick holds the session. The shell keeps its content and asks again.
+    Busy,
+    Unchanged,
+    Changed,
+}
+
+/// What one tick of the replica clock did.
+struct ClockTick {
+    changed: bool,
+    busy: bool,
 }
 
 impl DesktopShellView {
@@ -84,15 +99,43 @@ impl DesktopShellView {
         // Each writer of a synced session wakes the clock with its edits and writes.
         self.state.store.set_replica_wake(wake.clone());
         let mut waiter = wake.waiter();
+        // A page that a view starts to show opens from the local database at once, without a wait
+        // for the maintenance tick.
+        let mut last_visible = self.state.visible_doc_ids();
+        cx.observe(&cx.entity(), move |shell, _, _| {
+            let visible = shell.state.visible_doc_ids();
+            if visible != last_visible {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let opened = visible.iter().filter(|id| !last_visible.contains(id));
+                    let closed = last_visible.iter().filter(|id| !visible.contains(id));
+                    shell.state.store.change_shown_docs(opened, closed);
+                }
+                wake.wake();
+                last_visible = visible;
+            }
+        })
+        .detach();
         cx.spawn(async move |shell, cx| {
             loop {
                 let woken = waiter.wait_or(clock.timer(MAINTENANCE_TICK)).await;
-                let Ok(changed) = shell.update(cx, |shell, cx| {
+                let Ok(mut tick) = shell.update(cx, |shell, cx| {
                     shell.tick_web_cloud(pump.as_deref_mut(), now(), cx)
                 }) else {
                     break;
                 };
-                if woken && changed {
+                let changed = tick.changed;
+                // The sync tick on the runtime holds the session: project after it ends, and
+                // start no further tick for that.
+                while tick.busy {
+                    clock.timer(WAKE_SPACING).await;
+                    let Ok(next) = shell.update(cx, |shell, cx| shell.project_bound_replica(cx))
+                    else {
+                        return;
+                    };
+                    tick = next;
+                }
+                if woken && (changed || tick.changed) {
                     clock.timer(WAKE_SPACING).await;
                 }
             }
@@ -132,7 +175,7 @@ impl DesktopShellView {
         pump: Option<&mut (dyn DesktopCloudHost + 'static)>,
         now: i64,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> ClockTick {
         let retry_catalog = self.cloud.retry_web_catalog && !self.cloud.busy;
         if retry_catalog {
             self.web_cloud_online(cx);
@@ -144,7 +187,10 @@ impl DesktopShellView {
                 Some(cloud) => cloud.host.as_mut(),
                 None => {
                     self.save_bound_cloud_route();
-                    return retry_catalog;
+                    return ClockTick {
+                        changed: retry_catalog,
+                        busy: false,
+                    };
                 }
             },
         };
@@ -196,15 +242,9 @@ impl DesktopShellView {
             changed |= std::mem::replace(&mut self.cloud.web_storage_failed, storage_failed)
                 != storage_failed;
         }
-        // A route of the start link opens once the replica holds its target.
-        let projected = self.project_web_cloud(&visible);
+        let projected = self.project_replica(&visible, cx);
+        changed |= projected.changed;
         self.cloud.workspace_avatars.release_retired(cx);
-        if self.retry_cloud_link_route(cx) || projected {
-            self.sync_editors(cx);
-            changed = true;
-        } else if self.cloud.binding.is_some() {
-            changed |= self.editor_host.sync_fetched_blobs(&self.state.store, cx);
-        }
         if changed {
             cx.notify();
         }
@@ -213,7 +253,42 @@ impl DesktopShellView {
         for (scope, workspace, error) in errors {
             self.cloud_remote_error(scope, workspace, error, cx);
         }
-        changed || retry_catalog || reported_error
+        ClockTick {
+            changed: changed || retry_catalog || reported_error,
+            busy: projected.busy,
+        }
+    }
+
+    /// Project the bound replica again after a sync tick held its session.
+    fn project_bound_replica(&mut self, cx: &mut Context<Self>) -> ClockTick {
+        let visible = self.state.visible_doc_ids();
+        let tick = self.project_replica(&visible, cx);
+        if tick.changed {
+            cx.notify();
+        }
+        tick
+    }
+
+    fn project_replica(&mut self, visible: &[String], cx: &mut Context<Self>) -> ClockTick {
+        let projection = self.project_web_cloud(visible);
+        let busy = projection == Projection::Busy;
+        // A page read from the local database needs no session.
+        #[cfg(not(target_arch = "wasm32"))]
+        let projection = if self.state.store.take_stored_docs() {
+            Projection::Changed
+        } else {
+            projection
+        };
+        // A route of the start link opens once the replica holds its target.
+        let changed = if self.retry_cloud_link_route(cx) || projection == Projection::Changed {
+            self.sync_editors(cx);
+            true
+        } else {
+            !busy
+                && self.cloud.binding.is_some()
+                && self.editor_host.sync_fetched_blobs(&self.state.store, cx)
+        };
+        ClockTick { changed, busy }
     }
 
     /// Keep the route of the page on the bound cloud workspace, so that a reload of the page
@@ -243,13 +318,15 @@ impl DesktopShellView {
         }
     }
 
-    fn project_web_cloud(&mut self, visible: &[String]) -> bool {
+    fn project_web_cloud(&mut self, visible: &[String]) -> Projection {
         let Some(binding) = self.cloud.binding.as_mut() else {
-            return false;
+            return Projection::Unchanged;
         };
         let session = binding.session.clone();
-        let Ok(session) = session.lock() else {
-            return false;
+        let session = match session.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::WouldBlock) => return Projection::Busy,
+            Err(TryLockError::Poisoned(_)) => return Projection::Unchanged,
         };
         // Web Desktop keeps the marks on the binding; the native host keeps them per shell.
         #[cfg(target_arch = "wasm32")]
@@ -339,7 +416,7 @@ impl DesktopShellView {
             }
         }
         for id in visible {
-            let Some(revision) = session.doc_revision(id) else {
+            let Some(revision) = session.doc_instance_version(id) else {
                 continue;
             };
             if doc_marks.get(id) != Some(&revision)
@@ -349,11 +426,22 @@ impl DesktopShellView {
                 changed = true;
             }
         }
+        // The Web session closes no page.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut shown = self.editor_host.shown_doc_ids(store);
+            shown.extend(visible.iter().cloned());
+            changed |= store.unload_cold_docs(&session, &shown);
+        }
         drop(session);
         if root_updated {
             changed |= self.sync_active_cloud_workspace_name();
         }
-        changed
+        if changed {
+            Projection::Changed
+        } else {
+            Projection::Unchanged
+        }
     }
 }
 
@@ -571,7 +659,7 @@ mod frame_budget_tests {
             view.cloud.projected = ProjectedRevisions {
                 shell_id: shell_id.clone(),
                 root: Some(root),
-                docs: BTreeMap::from([(doc.clone(), session.doc_revision(&doc).unwrap())]),
+                docs: BTreeMap::from([(doc.clone(), session.doc_instance_version(&doc).unwrap())]),
             };
             view.cloud
                 .access
@@ -988,8 +1076,8 @@ mod tests {
         );
 
         with_cloud_shell(session, |shell, session| {
-            assert!(shell.project_web_cloud(&[]));
-            assert!(!shell.project_web_cloud(&[]));
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Changed);
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Unchanged);
             assert!(!shell.state.store.docs["doc-1"].meta.is_favorite);
             assert!(!shell.state.store.template_settings().enable_page_template);
 
@@ -1054,8 +1142,8 @@ mod tests {
                     .unwrap();
             }
 
-            assert!(shell.project_web_cloud(&[]));
-            assert!(!shell.project_web_cloud(&[]));
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Changed);
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Unchanged);
 
             let store = &shell.state.store;
             assert_eq!(store.directory.db().user_id(), USER_ID);
@@ -1127,7 +1215,10 @@ mod tests {
         );
 
         with_cloud_shell(session, |shell, session| {
-            assert!(shell.project_web_cloud(&["doc-1".into()]));
+            assert_eq!(
+                shell.project_web_cloud(&["doc-1".into()]),
+                Projection::Changed
+            );
             let original_client_id = shell.state.store.docs["doc-1"]
                 .try_session()
                 .unwrap()
@@ -1180,7 +1271,10 @@ mod tests {
                     .unwrap();
             }
 
-            assert!(shell.project_web_cloud(&["doc-1".into()]));
+            assert_eq!(
+                shell.project_web_cloud(&["doc-1".into()]),
+                Projection::Changed
+            );
             let entry = &shell.state.store.docs["doc-1"];
             assert_eq!(entry.client_id(), original_client_id);
             assert_eq!(entry.hydration, DocHydrationState::Hydrated);
@@ -1245,7 +1339,7 @@ mod tests {
                 "doc-deleted".into(),
                 "doc-trashed".into(),
             ];
-            assert!(shell.project_web_cloud(&visible));
+            assert_eq!(shell.project_web_cloud(&visible), Projection::Changed);
             assert_eq!(shell.state.store.backlinks_for("doc-target").len(), 2);
             assert!(shell.cloud.projected.docs.contains_key("doc-deleted"));
             assert!(shell.cloud.projected.docs.contains_key("doc-trashed"));
@@ -1258,7 +1352,7 @@ mod tests {
                 db.delete_page("doc-deleted").unwrap();
                 db.trash_page("doc-trashed", NOW_MS + 10).unwrap();
             }
-            assert!(shell.project_web_cloud(&visible));
+            assert_eq!(shell.project_web_cloud(&visible), Projection::Changed);
             assert!(!shell.state.store.docs.contains_key("doc-deleted"));
             assert!(shell.state.store.docs["doc-trashed"].meta.trashed);
             assert!(!shell.cloud.projected.docs.contains_key("doc-deleted"));
@@ -1270,7 +1364,7 @@ mod tests {
                 let mut dir = guard.directory().lock_directory();
                 dir.db_mut().restore_page("doc-trashed").unwrap();
             }
-            assert!(shell.project_web_cloud(&[]));
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Changed);
             assert!(!shell.state.store.docs["doc-trashed"].meta.trashed);
             let backlinks = shell.state.store.backlinks_for("doc-target");
             assert_eq!(backlinks.len(), 1);
@@ -1304,7 +1398,10 @@ mod tests {
         );
 
         with_cloud_shell(session, |shell, session| {
-            assert!(shell.project_web_cloud(&["doc-000".into()]));
+            assert_eq!(
+                shell.project_web_cloud(&["doc-000".into()]),
+                Projection::Changed
+            );
             assert_eq!(shell.state.store.docs.len(), DOC_COUNT);
             let session_client_id = session.lock().unwrap().client_id();
             for (idx, (id, entry)) in shell.state.store.docs.iter_mut().enumerate() {
@@ -1334,8 +1431,8 @@ mod tests {
                 )
                 .unwrap();
             }
-            assert!(shell.project_web_cloud(&[]));
-            assert!(!shell.project_web_cloud(&[]));
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Changed);
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Unchanged);
             assert_eq!(shell.state.store.docs.len(), DOC_COUNT);
             assert_eq!(
                 shell.state.store.docs["doc-000"].meta.title,
@@ -1370,7 +1467,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            assert!(shell.project_web_cloud(&[]));
+            assert_eq!(shell.project_web_cloud(&[]), Projection::Changed);
             assert_eq!(shell.state.store.docs.len(), DOC_COUNT + 1);
             assert_eq!(
                 shell.state.store.docs["doc-500"].meta.title,

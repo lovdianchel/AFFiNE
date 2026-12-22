@@ -47,6 +47,12 @@ pub type StoredWorkspaces = BTreeMap<String, StoredDocs>;
 /// Blob payloads keyed by source ID within one workspace.
 pub type StoredBlobs = BTreeMap<String, Arc<Vec<u8>>>;
 
+/// Gives every stored blob of one workspace to its argument, one at a time. It runs on a
+/// background thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub type StoredBlobReader =
+    Box<dyn FnOnce(&mut dyn FnMut(String, Vec<u8>) -> Result<()>) -> Result<()> + Send>;
+
 /// Host document store of the local workspaces.
 pub trait LocalDocStore {
     /// Append a CRDT update to document `doc_id` of workspace `workspace_id`. The store keeps
@@ -65,6 +71,17 @@ pub trait LocalDocStore {
     /// Read the media already stored for this workspace.
     fn load_blobs(&self, _workspace_id: &str) -> StoredBlobs {
         StoredBlobs::new()
+    }
+
+    /// A step that reads the stored media of this workspace later on a background thread. A store
+    /// with its media on disk reads no stored bytes in this call. The default takes the media of
+    /// [`LocalDocStore::load_blobs`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn blob_reader(&self, workspace_id: &str) -> Option<StoredBlobReader> {
+        let blobs = self.load_blobs(workspace_id);
+        Some(Box::new(move |give| {
+            (blobs.into_iter()).try_for_each(|(id, bytes)| give(id, bytes.to_vec()))
+        }))
     }
 
     /// Check whether the host has registered a workspace without loading it.

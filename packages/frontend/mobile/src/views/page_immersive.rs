@@ -124,8 +124,12 @@ impl MobileShellView {
         let MobileRoute::Page(doc_id) = &self.state.route else {
             return;
         };
-        let painted = painted_page(self.page_editor(), doc_id, measured, window, cx);
-        measure_page_content(&mut self.published_a11y_tree, &self.state, doc_id, painted);
+        // Without an editor the page shows a placeholder, also when the shell still has blocks of
+        // a page whose stored content is damaged.
+        if let Some(editor) = self.page_editor() {
+            let painted = painted_page(Some(editor), doc_id, measured, window, cx);
+            measure_page_content(&mut self.published_a11y_tree, &self.state, doc_id, painted);
+        }
         if self.state.focused_a11y_id.as_deref().is_some_and(|id| {
             id.starts_with(DATABASE_PREFIX) && !self.published_a11y_tree.nodes.contains_key(id)
         }) {

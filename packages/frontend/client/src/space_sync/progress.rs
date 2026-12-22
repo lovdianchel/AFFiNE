@@ -374,13 +374,20 @@ mod tests {
         }
         peer.set_state(PeerSyncState::Ready);
         session.doc_sync.mark_load_in_flight(ROOT);
-        peer.set_event(PeerSyncEvent::RequestFailed {
-            operation: PeerOperation::Load,
-            address: session.doc_address(ROOT),
-            reason: affine_store::PeerFailureReason::Protocol,
-        });
-        session.process_sync_events(5).unwrap();
-        assert_eq!(session.workspace_sync_progress(&[]), Some(RootFailed));
+        // The first damaged answer starts the one full load that repairs it.
+        let repairing = Syncing {
+            settled: total - 1,
+            total,
+        };
+        for (now, progress) in [(5, repairing), (6, RootFailed)] {
+            peer.set_event(PeerSyncEvent::RequestFailed {
+                operation: PeerOperation::Load,
+                address: session.doc_address(ROOT),
+                reason: affine_store::PeerFailureReason::Protocol,
+            });
+            session.process_sync_events(now).unwrap();
+            assert_eq!(session.workspace_sync_progress(&[]), Some(progress));
+        }
     }
 
     #[test]
@@ -482,6 +489,33 @@ mod tests {
                 assert_eq!(session.workspace_sync_progress(&[]), Some(Synced));
             }
         }
+    }
+
+    #[test]
+    fn a_root_retry_during_a_rate_limit_goes_out_after_the_wait() {
+        let (mut session, peer) = replica(0);
+        peer.set_state(PeerSyncState::Ready);
+        peer.set_event(PeerSyncEvent::Ready);
+        session.process_sync_events(0).unwrap();
+        let address = session.doc_address(ROOT).unwrap();
+        assert!(peer.take_loads().contains(&address));
+        peer.set_event(PeerSyncEvent::RequestFailed {
+            operation: PeerOperation::Load,
+            address: Some(address.clone()),
+            reason: affine_store::PeerFailureReason::RateLimited {
+                retry_after_ms: Some(100),
+            },
+        });
+        session.process_sync_events(1).unwrap();
+        assert_eq!(session.workspace_sync_progress(&[]), Some(RootFailed));
+        session.reset_sync(&[], 2).unwrap();
+        session.process_sync_events(100).unwrap();
+        assert!(!peer.take_loads().contains(&address));
+        let waiting = session.workspace_sync_progress(&[]);
+        assert!(matches!(waiting, Some(Syncing { .. })), "{waiting:?}");
+        session.process_sync_events(101).unwrap();
+        assert!(peer.take_loads().contains(&address));
+        assert!(session.doc_sync.is_load_in_flight(ROOT));
     }
 
     #[test]

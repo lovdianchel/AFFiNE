@@ -22,6 +22,7 @@ use blocksuite_playground_doc::refs::DocRefEdge;
 use super::{
     derived::DerivedCache,
     doc_previews::{DocPreviews, StoredRead},
+    stored_pages::StoredPages,
 };
 use ui_i18n::Locale;
 
@@ -142,6 +143,7 @@ pub(crate) struct DocRevisions {
     crdt: HashMap<String, u64>,
     crdt_generation: u64,
     outbound_refs_ready: BTreeSet<String>,
+    pub(super) pages: StoredPages,
     index: OnceLock<HashMap<String, usize>>,
     journal_dates: OnceLock<HashMap<String, JournalSlots>>,
 }
@@ -156,6 +158,7 @@ impl Default for DocRevisions {
             crdt: HashMap::new(),
             crdt_generation: rev,
             outbound_refs_ready: BTreeSet::new(),
+            pages: StoredPages::default(),
             index: OnceLock::new(),
             journal_dates: OnceLock::new(),
         }
@@ -660,6 +663,7 @@ impl WorkspaceData {
         self.doc_crdt_updates.insert(doc_id.to_string(), update_v1);
         self.revisions.crdt.insert(doc_id.to_string(), rev);
         self.revisions.crdt_generation = rev;
+        self.revisions.pages.stored(doc_id);
         rev
     }
 
@@ -681,6 +685,7 @@ impl WorkspaceData {
     pub fn remove_doc_crdt_update(&mut self, doc_id: &str) {
         if self.doc_crdt_updates.remove(doc_id).is_some() {
             self.revisions.crdt.remove(doc_id);
+            self.revisions.pages.dropped(doc_id);
             self.revisions.crdt_generation = next_revision();
         }
     }

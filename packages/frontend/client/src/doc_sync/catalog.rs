@@ -271,6 +271,13 @@ impl CatalogSyncScheduler {
         );
     }
 
+    /// True while a load, a queued foreground load, or a write of the document is not finished.
+    pub(super) fn has_work(&self, id: &str) -> bool {
+        self.loads.contains_key(id)
+            || self.foreground.iter().any(|(_, queued)| queued == id)
+            || self.writes().any(|write| write.doc_id == id)
+    }
+
     pub(super) fn writes(&self) -> impl Iterator<Item = &CatalogDocWrite> {
         self.writes.values()
     }

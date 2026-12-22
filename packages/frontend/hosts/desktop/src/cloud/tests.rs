@@ -151,7 +151,7 @@ pub(super) fn ports_fixture(
         resume(&mut host, user, &format!("{user}-token"));
     }
     let ports = BearerPorts::new(NativeHttp(tape.clone()), &host.0);
-    (host.0, ports)
+    (host.0.clone(), ports)
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub struct DocMap {
     projection_revisions: BTreeMap<String, ((u64, u64), u64)>,
     map_id: u64,
     seq: u64,
+    unloads: u64,
 }
 
 impl DocMap {
@@ -30,11 +31,24 @@ impl DocMap {
             projection_revisions: BTreeMap::new(),
             map_id: NEXT_DOC_MAP_ID.fetch_add(1, Ordering::Relaxed),
             seq: 0,
+            unloads: 0,
         }
     }
 
-    pub(crate) fn cursor(&self) -> (u64, u64) {
-        (self.map_id, self.seq)
+    /// The map identity, its write counter, and its body unload counter.
+    pub(crate) fn cursor(&self) -> (u64, u64, u64) {
+        (self.map_id, self.seq, self.unloads)
+    }
+
+    /// Release the page body of `id` and keep its metadata. No content changed, so only the
+    /// unload counter advances: a reader drops the snapshots that it holds of this page.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn unload(&mut self, id: &str) {
+        if let Some(entry) = self.inner.get_mut(id).filter(|entry| entry.is_loaded()) {
+            entry.unload();
+            self.projection_revisions.remove(id);
+            self.unloads += 1;
+        }
     }
 
     /// Key for projections that depend on the structure, headings, or references.

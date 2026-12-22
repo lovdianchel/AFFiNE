@@ -20,7 +20,7 @@ use std::{
 use affine_client::{ClientResult, search::BlockSearchHit};
 use affine_desktop::{
     DesktopShellView, DesktopWorkspace, LOCAL_REGISTRY_WORKSPACE_ID, LocalDocStore,
-    LocalWorkspaces, StoredDocs, WorkspaceKind,
+    LocalWorkspaces, StoredBlobReader, StoredDocs, WorkspaceKind,
     cloud::{DesktopInstanceLock, WorkspaceLinkVisit},
     doc_store::WorkspaceArchivePort,
 };
@@ -713,6 +713,10 @@ impl LocalDocStore for WindowStore {
 
     fn load_blobs(&self, workspace_id: &str) -> BTreeMap<String, Arc<Vec<u8>>> {
         self.live(workspace_id, |pool| pool.store.blobs(workspace_id))
+    }
+
+    fn blob_reader(&self, workspace_id: &str) -> Option<StoredBlobReader> {
+        self.live(workspace_id, |pool| pool.store.blob_reader(workspace_id))
     }
 
     /// A deleted workspace takes the blob as written, so the shell does not wait for it.

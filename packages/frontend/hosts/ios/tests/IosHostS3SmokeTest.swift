@@ -380,8 +380,8 @@ struct IosHostS3SmokeTest {
       smokeLog("START [7/12]: WKWebView and SQLite upgrade drill")
       try await test0275SameSignatureWebViewAndSqliteUpgradeRollbackDrill()
       smokeLog("START [8/12]: mobile shell root routes, UITextInput, Search, back, and SQLite reopen")
-      try testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen()
-      try testShellAccessibilityElementsActionsScrollAndLayoutThrottle()
+      try await testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen()
+      try await testShellAccessibilityElementsActionsScrollAndLayoutThrottle()
       testShellAccessibilityPageScrollAnnouncements()
       smokeLog("START [9/12]: cloud host bridge Keychain lock, sign-in callback routing, and sign-out")
       testCloudHostBridgeKeychainLockCallbackRoutingAndSignOut()
@@ -2270,6 +2270,19 @@ struct IosHostS3SmokeTest {
     return best.map { CGPoint(x: $0.midX, y: $0.midY) }
   }
 
+  /// Draws frames until the Page route shows a document block. A stored page has no block before
+  /// a worker read it. The answer of the worker comes on the main queue, which runs only while
+  /// this task is suspended: a nested run loop does not serve it.
+  @MainActor
+  static func waitForPageBlocks(_ host: OpaquePointer, renderFrame: () -> Void) async {
+    let deadline = Date(timeIntervalSinceNow: 10)
+    while shellNodeCenter(host, "mobile.page.block.") == nil {
+      requireS3(Date() < deadline, "the page must show its document blocks in 10 s")
+      await withCheckedContinuation { next in DispatchQueue.main.async { next.resume() } }
+      renderFrame()
+    }
+  }
+
   /// Taps the shell node `prefix` through the C ABI touch path that `MetalHostView` forwards.
   static func shellTap(_ host: OpaquePointer, _ view: MetalHostView, _ id: UInt64, _ prefix: String) {
     guard let point = shellNodeCenter(host, prefix) else {
@@ -2299,7 +2312,7 @@ struct IosHostS3SmokeTest {
   }
 
   @MainActor
-  static func testShellAccessibilityElementsActionsScrollAndLayoutThrottle() throws {
+  static func testShellAccessibilityElementsActionsScrollAndLayoutThrottle() async throws {
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent("shell-accessibility-\(UUID())")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2470,6 +2483,7 @@ struct IosHostS3SmokeTest {
     requireS3(element("mobile.home.doc.").accessibilityActivate(), "A Home document must open")
     controller.renderFrameNow()
     requireS3(affine_ios_host_shell_route(host) == 5, "Document activation must open the Page route")
+    await waitForPageBlocks(host) { controller.renderFrameNow() }
     recordTree("Page")
     let originalDirection = controller.view.semanticContentAttribute
     let originalLayoutDirection = controller.view.effectiveUserInterfaceLayoutDirection
@@ -2832,7 +2846,7 @@ struct IosHostS3SmokeTest {
   ///    geometry, return with back, type into `Search` through the same `UITextInput`, unwind
   ///    the route history with `MobileBackCoordinator`, and reopen a flushed SQLite workspace.
   @MainActor
-  static func testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen() throws {
+  static func testMobileShellRootRoutesTextInputSearchBackAndSqliteReopen() async throws {
     let base = FileManager.default.temporaryDirectory.appendingPathComponent("shell-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: base) }
@@ -2865,6 +2879,7 @@ struct IosHostS3SmokeTest {
 
     shellTap(host, view, 1, "mobile.home.doc.")
     requireS3(affine_ios_host_shell_route(host) == 5, "Home row tap must open the Page route")
+    await waitForPageBlocks(host) { _ = affine_ios_host_render_frame(host, 2.0) }
     shellTap(host, view, 2, "mobile.page.block.")
     requireS3(affine_ios_host_wants_software_keyboard(host), "page block tap must want the keyboard")
     let before = affine_ios_host_utf16_len(host)
@@ -2965,6 +2980,7 @@ struct IosHostS3SmokeTest {
       let frame = UInt64(20 + 4 * index)
       shellTap(reopened, view, frame, row)
       requireS3(affine_ios_host_shell_route(reopened) == 5, "reopened Home row must open the page")
+      await waitForPageBlocks(reopened) { _ = affine_ios_host_render_frame(reopened, Double(frame)) }
       shellTap(reopened, view, frame + 1, "mobile.page.block.")
       reopenedTexts.append(shellText(reopened))
       if index == 0 {

@@ -5,9 +5,12 @@
 
 mod blobs;
 mod flush;
+mod live_reader;
 mod quarantine;
 
 use std::path::Path;
+
+pub use live_reader::{LiveDocLease, LiveDocReader, StoredDocRead};
 
 use affine_store::{
     AccountScope,
@@ -276,6 +279,7 @@ impl SqliteWorkspaceStore {
         }
         session.seed_acked_local_delete_tombstones(all_deleted);
         session.seed_disk_baseline_docs(disk_docs);
+        session.enable_durable_doc_eviction(!self.storage.is_read_only());
         #[cfg(feature = "cloud-sync")]
         if account_scope.is_some() && !self.storage.is_read_only() {
             let committed = self
@@ -355,13 +359,13 @@ impl SqliteWorkspaceStore {
                         session.seed_unpushed_docs([doc_id.to_string()]);
                     }
                 }
-                session.register_loaded_doc(doc_id, page);
+                session.install_loaded_doc(doc_id, page)?;
                 #[cfg(feature = "cloud-sync")]
                 session.ensure_loaded_doc_synced(doc_id, now_ms);
                 return session.open_document(doc_id);
             }
             if was_unopened {
-                session.seed_unpushed_subdoc_baseline(doc_id.to_string(), page);
+                session.register_unopened_unpushed_doc(doc_id.to_string(), page);
             }
         }
         if self.storage.is_read_only() {

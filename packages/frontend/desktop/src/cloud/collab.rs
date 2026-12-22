@@ -64,6 +64,13 @@ pub type CatalogPorts = Rc<dyn Fn() -> Box<dyn CatalogPort>>;
 /// Makes a workspace blob port for each avatar download.
 pub type WorkspaceBlobPorts = Rc<dyn Fn() -> Box<dyn BlobPort>>;
 
+/// The documents and files of a local copy that the shell and its session do not hold.
+#[derive(Default)]
+pub struct PreparedLocalCopy {
+    pub docs: BTreeMap<String, Vec<u8>>,
+    pub blobs: DesktopCopyBlobs,
+}
+
 /// Host hook for persisting a local copy before leaving a cloud workspace with unsynced edits.
 pub trait DesktopLocalCopyHost {
     /// Load data that the session has not downloaded before the shell takes the snapshot.
@@ -73,6 +80,22 @@ pub trait DesktopLocalCopyHost {
         _workspace_id: &'a str,
     ) -> SourceFuture<'a, DesktopCopyBlobs> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Load the documents and the files that neither the shell nor the session holds. A host that
+    /// closes idle pages without a database that the shell can read gives their stored content.
+    fn prepare_local_copy_bundle<'a>(
+        &'a mut self,
+        scope: &'a AccountScope,
+        workspace_id: &'a str,
+    ) -> SourceFuture<'a, PreparedLocalCopy> {
+        let blobs = self.prepare_local_copy(scope, workspace_id);
+        Box::pin(async {
+            Ok(PreparedLocalCopy {
+                blobs: blobs.await?,
+                ..PreparedLocalCopy::default()
+            })
+        })
     }
 
     /// Store `docs` (`doc_id`, Yjs V1 update) and `blobs` (`key`, `mime`, bytes) as the local

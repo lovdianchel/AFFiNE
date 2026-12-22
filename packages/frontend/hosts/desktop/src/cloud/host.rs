@@ -10,7 +10,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use affine_client::{
@@ -57,6 +60,8 @@ pub struct CloudShared {
     /// How many times each account dropped its replicas. An open that started before a drop
     /// drops its replica too.
     discards: RefCell<BTreeMap<AccountScope, u64>>,
+    /// The replica that each window shows, with the documents in its panes and its peek.
+    shown: RefCell<BTreeMap<u64, (Key, Vec<String>)>>,
     /// Block search of the replicas. Each index file is beside its replica database.
     search: BlockSearchService,
     /// The custom events of the connections of every replica.
@@ -86,6 +91,7 @@ impl CloudShared {
             replicas: RefCell::default(),
             opening: RefCell::default(),
             discards: RefCell::default(),
+            shown: RefCell::default(),
             opaque_events: OpaqueEventHub::new(is_reserved_event),
             wake: SyncWake::default(),
         }
@@ -386,11 +392,21 @@ pub struct NativeCloudHost(
     BTreeMap<AccountScope, TokenStamp>,
     /// The ports of the blob sync. Only the host of the replica clock has them.
     Option<BlobPorts>,
+    /// The key of this host in [`CloudShared::shown`].
+    u64,
 );
+
+impl Drop for NativeCloudHost {
+    fn drop(&mut self) {
+        self.0.shown.borrow_mut().remove(&self.3);
+    }
+}
 
 impl NativeCloudHost {
     pub(super) fn new(shared: Rc<CloudShared>) -> Self {
-        Self(shared, BTreeMap::new(), None)
+        static NEXT_HOST: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
+        Self(shared, BTreeMap::new(), None, id)
     }
 
     /// Sync the blobs of the replicas that this host ticks through `ports`.
@@ -416,6 +432,30 @@ impl DesktopCloudHost for NativeCloudHost {
                 errors.push((scope.clone(), None, error.clone()));
             }
         }
+        // Each replica gets the documents of every window, so the tick of one window never closes
+        // a page of another one.
+        let shown_docs = {
+            let mut shown = shared.shown.borrow_mut();
+            match visible {
+                Some((scope, id, docs)) => {
+                    let key = (scope.clone(), id.to_owned());
+                    shown.insert(self.3, (key, docs.to_vec()));
+                }
+                None => {
+                    shown.remove(&self.3);
+                }
+            }
+            let mut docs = BTreeMap::<Key, Vec<String>>::new();
+            for (key, visible) in shown.values() {
+                let docs = docs.entry(key.clone()).or_default();
+                for doc in visible {
+                    if !docs.contains(doc) {
+                        docs.push(doc.clone());
+                    }
+                }
+            }
+            docs
+        };
         let mut blob_ticks = Vec::new();
         for (key, replica) in shared.replicas.borrow_mut().iter_mut() {
             let (scope, id) = key;
@@ -438,9 +478,7 @@ impl DesktopCloudHost for NativeCloudHost {
                     eprintln!("AFFiNE could not resume a cloud workspace: {error:#}");
                 }
             }
-            let docs = visible
-                .filter(|(account, workspace, _)| *account == scope && *workspace == id)
-                .map_or(&[][..], |(_, _, docs)| docs);
+            let docs = shown_docs.get(key).map_or(&[][..], Vec::as_slice);
             if let Some(error) = replica.tick_sync(docs, now_ms, allow_network) {
                 allow_network = false;
                 if error != RemoteError::SessionExpired {

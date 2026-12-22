@@ -143,9 +143,12 @@ pub struct WorkspaceSession {
     pub(crate) edited_pages: Option<BTreeSet<String>>,
     pub(crate) edit_windows: BTreeMap<String, crate::session_ops::EditWindow>,
     pub(crate) open_docs: BTreeMap<String, PageDocSession>,
+    pub(crate) open_marks: crate::session_ops::OpenDocTracker,
     pub(crate) unopened_unpushed_docs: BTreeMap<String, PageDocSession>,
     pub(crate) disk_baseline_doc_ids: BTreeSet<String>,
     pub(crate) unhydrated_pending_deltas: BTreeMap<String, Vec<UnhydratedDelta>>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) live_docs: Option<crate::sqlite_session::LiveDocReader>,
     /// `true` when `SqliteWorkspaceStore` loaded this session, so other writers can add docs.
     #[cfg(any(feature = "cloud-sync", test))]
     pub(crate) has_sqlite_backing: bool,
@@ -258,9 +261,12 @@ impl WorkspaceSession {
             edited_pages: None,
             edit_windows: BTreeMap::new(),
             open_docs: BTreeMap::new(),
+            open_marks: Default::default(),
             unopened_unpushed_docs: BTreeMap::new(),
             disk_baseline_doc_ids: BTreeSet::new(),
             unhydrated_pending_deltas: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            live_docs: None,
             #[cfg(any(feature = "cloud-sync", test))]
             has_sqlite_backing: false,
             unverified_remote_docs: VecDeque::new(),
@@ -457,7 +463,7 @@ impl WorkspaceSession {
             self.directory
                 .upsert_doc_snapshot(&summary.id, snap, page.revision());
         }
-        self.open_docs.insert(doc_id.clone(), page);
+        self.insert_created_doc(&doc_id, page);
         self.active_doc_id = Some(doc_id.clone());
 
         let mut pending = self.directory.drain_pending_updates();
@@ -483,36 +489,6 @@ impl WorkspaceSession {
             self.ensure_loaded_doc_synced(&doc_id, now_ms);
         }
         Ok((summary, pending))
-    }
-
-    /// Register an already-loaded [`PageDocSession`] (e.g. hydrated from SQLite WAL), replaying
-    /// any local or remote deltas staged while the document was unhydrated.
-    pub fn register_loaded_doc(&mut self, doc_id: impl Into<String>, mut page: PageDocSession) {
-        let doc_id = doc_id.into();
-        if self.doc_sync.is_permanently_deleted(&doc_id) {
-            return;
-        }
-        if let Some(unopened) = self.unopened_unpushed_docs.remove(&doc_id)
-            && let Ok(unopened_bytes) = unopened.encode_update_v1()
-            && !unopened_bytes.is_empty()
-            && unopened_bytes != [0, 0]
-            && page.apply_remote_update_v1(&unopened_bytes).is_ok()
-        {
-            let _ = rotate_page_client_if_required(&mut page);
-        }
-        self.forget_unverified_remote_doc(&doc_id);
-        let remote_err_ts = self.replay_and_drain_unhydrated_deltas(&doc_id, &mut page);
-        if let Ok(snap) = page.read_page_snapshot_arc() {
-            self.directory
-                .upsert_doc_snapshot(&EditorDocId::new(&doc_id), snap, page.revision());
-        }
-        self.open_docs.insert(doc_id.clone(), page);
-        #[cfg(feature = "cloud-sync")]
-        if let Some(err_ts) = remote_err_ts {
-            self.trigger_reconcile_after_remote_error(&doc_id, err_ts);
-        }
-        #[cfg(not(feature = "cloud-sync"))]
-        let _ = remote_err_ts;
     }
 
     #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
@@ -565,6 +541,7 @@ impl WorkspaceSession {
         if !self.open_docs.contains_key(doc_id) {
             return Err(ClientError::DocNotFound(doc_id.to_string()));
         }
+        self.touch_open_doc(doc_id);
         self.active_doc_id = Some(doc_id.to_string());
         self.open_docs
             .get(doc_id)

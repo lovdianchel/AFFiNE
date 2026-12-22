@@ -638,6 +638,13 @@ impl RenderOnce for PeekModal {
         } else {
             // A document that the sync still fetches shows its loading state, as a pane does.
             let state = &self.shell.read(app).state;
+            // The read of the local database takes a frame or two: no text flashes for it.
+            #[cfg(not(target_family = "wasm"))]
+            if (state.peek_view.doc_id.as_deref())
+                .is_some_and(|id| state.store.is_reading_stored_doc(id))
+            {
+                return div().size_full().bg(palette.bg_canvas).into_any_element();
+            }
             let loading = state.peek_view.doc_id.as_deref().is_some_and(|id| {
                 state
                     .store
@@ -729,6 +736,7 @@ impl RenderOnce for PeekModal {
                 controls.into_any_element(),
                 crate::motion::OverlayTransform::MASK_FADE,
             ))
+            .into_any_element()
     }
 }
 

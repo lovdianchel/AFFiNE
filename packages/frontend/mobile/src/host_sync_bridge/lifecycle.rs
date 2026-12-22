@@ -2,10 +2,21 @@
 
 use super::*;
 
-fn close_store(store: &Arc<SqliteWorkspaceStore>, sync: &SqliteSyncHost, checkpoint: bool) {
+/// Page cache of the read-only connection that answers page switches.
+const READER_CACHE_KIB: u32 = 1_000;
+
+fn close_store(
+    store: &Arc<SqliteWorkspaceStore>,
+    sync: &SqliteSyncHost,
+    reader: Option<&LiveDocReader>,
+    checkpoint: bool,
+) {
     // A cloud move can still read the store; it closes when that move drops it.
     let sole_owner = Arc::strong_count(store) <= 2;
     let _ = sync.save_local_with(|runtime, store| {
+        if let Some(reader) = reader {
+            runtime.block_on(reader.close());
+        }
         if checkpoint {
             runtime.block_on(store.checkpoint())?;
         }
@@ -181,9 +192,11 @@ impl HostSyncBridge {
         now_ms: i64,
         evict: bool,
     ) -> ClientResult<()> {
-        if self.mounted.is_none() {
+        let Some(mounted) = &self.mounted else {
             return Ok(());
-        }
+        };
+        // The lease keeps the read connection open past the shell, so its close is awaited.
+        let lease = mounted.reader.lease();
         if shell.connection.is_some() || shell.workspace_bridge.is_some() {
             shell.disconnect_workspace(now_ms)?;
         }
@@ -195,7 +208,8 @@ impl HostSyncBridge {
             self.search.release();
             shell.state.block_search.set_source(None);
         }
-        close_store(&mounted.store, &mounted.sync, true);
+        close_store(&mounted.store, &mounted.sync, Some(&mounted.reader), true);
+        drop(lease);
         if let Some(release) = mounted.release {
             release();
         }
@@ -278,15 +292,19 @@ impl HostSyncBridge {
         opening.store = Some((store.clone(), sync.clone()));
         let client_id = blocksuite_playground_doc::try_random_client_id()
             .map_err(|e| ClientError::Store(format!("making a client ID: {e}")))?;
-        let mut session = sync.save_local_with(move |runtime, store| {
-            runtime.block_on(store.load_workspace_session(
+        let (mut session, reader) = sync.save_local_with(move |runtime, store| {
+            let mut session = runtime.block_on(store.load_workspace_session(
                 &user,
                 client_id,
                 HostKind::Native,
                 &server_id,
                 &base_url,
                 now_ms,
-            ))
+            ))?;
+            let reader =
+                LiveDocReader::new(store.storage().path(), READER_CACHE_KIB, runtime.clone());
+            session.set_live_doc_reader(reader.clone());
+            Ok((session, reader))
         })?;
         if let Some(peer) = peer {
             session.bind_document_peer(peer)?;
@@ -331,8 +349,7 @@ impl HostSyncBridge {
             key,
             store,
             sync,
-            hydrated: HashSet::new(),
-            failed: None,
+            reader,
             release: opening.release.take(),
         });
         Ok(())
@@ -349,7 +366,7 @@ struct Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         if let Some((store, sync)) = self.store.take() {
-            close_store(&store, &sync, false);
+            close_store(&store, &sync, None, false);
         }
         if let Some(release) = self.release.take() {
             release();
@@ -364,7 +381,7 @@ impl Drop for HostSyncBridge {
         #[cfg(feature = "block-search")]
         self.search.shut_down();
         if let Some(mounted) = self.mounted.take() {
-            close_store(&mounted.store, &mounted.sync, true);
+            close_store(&mounted.store, &mounted.sync, Some(&mounted.reader), true);
             if let Some(release) = mounted.release {
                 release();
             }

@@ -290,6 +290,18 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeShellFlushWorkspac
     with_editor_mut(handle, AndroidEditorRuntime::flush_shell_workspace).unwrap_or(-1)
 }
 
+/// Whether a commit or a page load of the mounted workspace runs. The shell refuses to detach
+/// the store until it ends. Only the parity check of the `host-jni` build calls it.
+#[cfg(feature = "host-jni")]
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_ShellWork_nativeHasPendingWork(
+    _env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+) -> JBoolean {
+    u8::from(with_editor_mut(handle, AndroidEditorRuntime::has_pending_shell_work).unwrap_or(false))
+}
+
 /// Frees the block search index of the shown workspace when the system trims the memory of the
 /// app. The next block search builds it again. Returns `false` when no workspace is mounted.
 #[unsafe(no_mangle)]

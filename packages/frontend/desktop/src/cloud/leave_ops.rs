@@ -1,15 +1,68 @@
 //! Leave-workspace guard, multi-account scoped removal, and unique local-copy persistence.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+    time::Duration,
+};
 
-use affine_client::AccountAccess;
+use affine_client::{AccountAccess, WorkspaceSession};
 use affine_store::AccountScope;
 use ui::Context;
 
-use super::{LeaveWorkspaceChoice, collab::MemberConfirm};
-use crate::{DesktopRoute, DesktopShellView, doc_store::WorkspaceKind};
+use super::{LeaveWorkspaceChoice, PreparedLocalCopy, collab::MemberConfirm};
+use crate::{
+    DesktopRoute, DesktopShellView,
+    doc_store::{PendingUpdates, StoredCopy, WorkspaceKind, flush_pending_updates},
+};
+
+/// Most reads of the stored pages for one local copy. The workspace takes no edit meanwhile, so
+/// only pages that the session closes during a read cause another one.
+const COPY_ATTEMPTS: usize = 3;
+
+/// The wait before the next attempt to lock a session that a sync tick holds.
+const LOCK_RETRY: Duration = Duration::from_millis(16);
+
+/// What one attempt to copy the workspace gave.
+enum CopyStep<T> {
+    Done(T),
+    /// A sync tick holds the session.
+    Busy,
+    /// A page changed or went back to the store during the read. The Web reads no store here.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Changed,
+}
+
+fn copy_error(error: anyhow::Error) -> String {
+    format!("Cannot copy the workspace. Your membership was kept. {error:#}")
+}
 
 impl DesktopShellView {
+    /// Lock the session of the workspace that the user leaves, with every editor change in it.
+    /// Return `None` while a sync tick holds the session. Fail when the shell shows another
+    /// session.
+    fn lock_leaving<'a>(
+        &self,
+        source: &'a Arc<Mutex<WorkspaceSession>>,
+        editor_updates: &PendingUpdates,
+    ) -> anyhow::Result<Option<MutexGuard<'a, WorkspaceSession>>> {
+        anyhow::ensure!(
+            self.cloud
+                .binding
+                .as_ref()
+                .is_some_and(|binding| Arc::ptr_eq(&binding.session, source)),
+            "The workspace is no longer open"
+        );
+        let mut session = match source.try_lock() {
+            Ok(session) => session,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => anyhow::bail!("Cannot read the workspace session"),
+        };
+        let now = self.state.store.doc_time_ms(self.state.logical_clock_ms);
+        flush_pending_updates(editor_updates, &mut session, now)?;
+        Ok(Some(session))
+    }
+
     pub(crate) fn pending_push_count_for_workspace(
         &self,
         scope: &AccountScope,
@@ -198,53 +251,122 @@ impl DesktopShellView {
                     "Local copy storage is unavailable. Your membership and drafts were kept."
                         .to_owned()
                 })?;
-                let remote_blobs = host
-                    .prepare_local_copy(&scope, &remote_workspace_id)
+                let PreparedLocalCopy {
+                    docs: cold_docs,
+                    blobs: remote_blobs,
+                } = host
+                    .prepare_local_copy_bundle(&scope, &remote_workspace_id)
                     .await
                     .map_err(|error| error.to_string())?;
-                let (id, name, mut snapshot) = shell
-                    .update(cx, |this, cx| {
-                        this.sync_editors(cx);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let local_id = this
-                            .state
-                            .store
-                            .allocate_unique_local_copy_id(&remote_workspace_id);
-                        #[cfg(target_arch = "wasm32")]
-                        let local_id = this.state.store.allocate_unique_local_copy_id(
-                            &super::web::web_local_copy_id(&remote_workspace_id)?,
-                        );
-                        let name = if workspace_name.trim().is_empty() {
-                            "Local copy".to_owned()
-                        } else {
-                            format!("{workspace_name} (Local copy)")
+                let clock = shell
+                    .update(cx, |this, _| this.cloud_clock.0.clone())
+                    .map_err(|error| error.to_string())?;
+                let mut attempts = 0;
+                let (id, name, mut snapshot) = 'copy: loop {
+                    attempts += 1;
+                    // The stored pages and files read on a background thread, without the UI
+                    // thread and the session lock.
+                    #[cfg(not(target_family = "wasm"))]
+                    let (read, mut stored) = {
+                        let (read, executor) = loop {
+                            let started = shell
+                                .update(cx, |this, cx| {
+                                    this.sync_editors(cx);
+                                    let session =
+                                        this.lock_leaving(&source_session, &editor_updates)?;
+                                    Ok(session.map(|session| {
+                                        let read = crate::doc_store::StoredCopyRead::new(&session);
+                                        (read, cx.background_executor().clone())
+                                    }))
+                                })
+                                .map_err(|error| error.to_string())?
+                                .map_err(copy_error)?;
+                            match started {
+                                Some(started) => break started,
+                                None => clock.timer(LOCK_RETRY).await,
+                            }
                         };
-                        #[cfg(not(target_family = "wasm"))]
-                        let mut blobs = this.editor_host.workspace_blobs_snapshot(&shell_id);
-                        #[cfg(target_family = "wasm")]
-                        let mut blobs = std::collections::BTreeMap::new();
-                        blobs.extend(
-                            remote_blobs
-                                .iter()
-                                .map(|(key, _, data)| (key.clone(), data.clone())),
-                        );
-                        let mut session = source_session
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("Cannot read the workspace session"))?;
-                        crate::doc_store::flush_pending_updates(
-                            &editor_updates,
-                            &mut session,
-                            this.state.store.doc_time_ms(this.state.logical_clock_ms),
-                        )?;
-                        let snapshot = this.state.store.snapshot_workspace_for_local_copy(
-                            &shell_id, &local_id, &session, blobs,
-                        )?;
-                        Ok::<_, anyhow::Error>((local_id, name, snapshot))
-                    })
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| {
-                        format!("Cannot copy the workspace. Your membership was kept. {error:#}")
-                    })?;
+                        executor
+                            .spawn(async move {
+                                let stored = match &read {
+                                    Some(read) => read.read()?,
+                                    None => StoredCopy::default(),
+                                };
+                                Ok::<_, anyhow::Error>((read, stored))
+                            })
+                            .await
+                            .map_err(copy_error)?
+                    };
+                    #[cfg(target_family = "wasm")]
+                    let mut stored = StoredCopy::default();
+                    for (id, bytes) in &cold_docs {
+                        let page = stored.docs.entry(id.clone());
+                        page.or_insert_with(|| bytes.clone());
+                    }
+                    let mut stored = Some(stored);
+                    loop {
+                        let step = shell.update(cx, |this, cx| {
+                            this.sync_editors(cx);
+                            let Some(session) =
+                                this.lock_leaving(&source_session, &editor_updates)?
+                            else {
+                                return Ok(CopyStep::Busy);
+                            };
+                            // A page that changed or went back to the store during the read needs
+                            // a new read.
+                            #[cfg(not(target_family = "wasm"))]
+                            if (read.as_ref()).is_some_and(|read| !read.is_current(&session)) {
+                                return Ok(CopyStep::Changed);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let local_id = this
+                                .state
+                                .store
+                                .allocate_unique_local_copy_id(&remote_workspace_id);
+                            #[cfg(target_arch = "wasm32")]
+                            let local_id = this.state.store.allocate_unique_local_copy_id(
+                                &super::web::web_local_copy_id(&remote_workspace_id)?,
+                            );
+                            let name = if workspace_name.trim().is_empty() {
+                                "Local copy".to_owned()
+                            } else {
+                                format!("{workspace_name} (Local copy)")
+                            };
+                            #[cfg(not(target_family = "wasm"))]
+                            let mut blobs = this.editor_host.workspace_blobs_snapshot(&shell_id);
+                            #[cfg(target_family = "wasm")]
+                            let mut blobs = std::collections::BTreeMap::new();
+                            blobs.extend(
+                                remote_blobs
+                                    .iter()
+                                    .map(|(key, _, data)| (key.clone(), data.clone())),
+                            );
+                            let snapshot = this
+                                .state
+                                .store
+                                .snapshot_workspace_for_local_copy_with_stored(
+                                    &shell_id,
+                                    &local_id,
+                                    &session,
+                                    stored.take().unwrap_or_default(),
+                                    blobs,
+                                )?;
+                            Ok::<_, anyhow::Error>(CopyStep::Done((local_id, name, snapshot)))
+                        });
+                        match step
+                            .map_err(|error| error.to_string())?
+                            .map_err(copy_error)?
+                        {
+                            CopyStep::Done(copy) => break 'copy copy,
+                            CopyStep::Busy => clock.timer(LOCK_RETRY).await,
+                            CopyStep::Changed if attempts < COPY_ATTEMPTS => break,
+                            CopyStep::Changed => {
+                                let error = anyhow::anyhow!("The workspace still changes");
+                                return Err(copy_error(error));
+                            }
+                        }
+                    }
+                };
                 let types: std::collections::BTreeMap<_, _> = remote_blobs
                     .into_iter()
                     .map(|(key, mime, _)| (key, mime))

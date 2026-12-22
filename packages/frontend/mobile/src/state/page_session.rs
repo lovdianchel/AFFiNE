@@ -613,9 +613,19 @@ impl MobileAppState {
         self.open_doc(&doc_id, origin);
     }
 
+    /// Names one visit of a route in one visit of a workspace. A return to the same route is
+    /// another visit.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn visit(&self) -> (u64, u64) {
+        (self.workspace_visit, self.route_visit.0)
+    }
+
     /// After a route change: a reveal leaves with its page, and `Search` sends its query again
     /// when it shows next, because the documents can change meanwhile.
     pub(super) fn settle_route_change(&mut self, now_ms: f64) {
+        if self.route_visit.1 != self.route {
+            self.route_visit = (self.route_visit.0 + 1, self.route.clone());
+        }
         if self.route != MobileRoute::Search {
             self.block_search.sent = None;
         }

@@ -41,9 +41,11 @@ impl SqliteImmediateWriteLock {
 }
 
 /// Macro-free SQLite workspace storage engine compatible with 0.27.4 / 0.27.5 in-place databases.
+/// A clone shares the connections, so closing one closes both.
+#[derive(Clone)]
 pub struct SqliteDocStorage {
     pub(super) pool: Pool<Sqlite>,
-    path: String,
+    pub(super) path: String,
     pub(super) read_only: bool,
 }
 

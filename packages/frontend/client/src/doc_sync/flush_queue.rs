@@ -428,16 +428,21 @@ impl DocSyncCoordinator {
         }
     }
 
-    /// Reset load flags on disconnect. The peer retains pushes for replay.
+    /// Reset load flags on disconnect. The peer retains pushes for replay. A revoked document stays
+    /// revoked until the next connection is ready.
     pub fn on_disconnected(&mut self) {
         // A push of the lost connection holds no update back: the next edit goes out at once.
         #[cfg(feature = "cloud-sync")]
         self.clear_live_pushes();
+        #[cfg(feature = "cloud-sync")]
+        self.limited_loads.clear();
         self.invalidation.in_flight = false;
         self.invalidation.scheduled_at_ms = None;
         for entry in self.entries.values_mut() {
             entry.load_in_flight = false;
             entry.load_failed = false;
+            entry.load_repair = super::LoadRepair::Available;
+            entry.subscription_gap = false;
             entry.write_failed = false;
             entry.stale_reload_needed = false;
             match &mut entry.phase {

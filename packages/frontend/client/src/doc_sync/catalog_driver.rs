@@ -9,7 +9,9 @@ use blocksuite_playground_doc::crdt_v1::{
 
 use super::{
     catalog::{CatalogDocWrite, CatalogInvalidation, LoadOwner, MAX_COLD_UPDATE_BYTES, READY_AT},
-    is_non_empty_update, parse_table_doc_id,
+    is_non_empty_update,
+    load_blocks::RATE_LIMIT_WAIT_MS,
+    parse_table_doc_id,
 };
 use crate::{ClientResult, WorkspaceSession, remote::RemoteError};
 
@@ -47,7 +49,6 @@ impl WorkspaceSession {
             return;
         }
         self.commit_cold_doc_image_blob_refs(&write.doc_id);
-        #[cfg(not(target_family = "wasm"))]
         self.seed_disk_baseline_docs([write.doc_id.clone()]);
         let id = write.doc_id.as_str();
         if !write.foreground
@@ -55,7 +56,7 @@ impl WorkspaceSession {
             && !self.doc_sync.is_load_in_flight(id)
             && !self.doc_sync.has_pending_push(id)
         {
-            self.doc_sync.on_doc_loaded(id, write.timestamp_ms);
+            self.doc_sync.on_cold_doc_persisted(id, write.timestamp_ms);
         }
     }
 
@@ -89,6 +90,9 @@ impl WorkspaceSession {
             .iter()
             .filter_map(|a| self.local_peer_id(a))
             .collect();
+        for id in held.difference(&self.doc_sync.catalog.held.clone()) {
+            self.doc_sync.allow_load_repair(id);
+        }
         let previous = std::mem::replace(&mut self.doc_sync.catalog.held, held);
         for id in previous {
             if self.doc_sync.catalog.held.contains(&id) {
@@ -102,15 +106,51 @@ impl WorkspaceSession {
     }
 
     /// Queue a foreground load for an open editor or peek. It shares a request with the catalog.
+    /// A page that lost its subscription since its last load gets one diff. A repeated call sends
+    /// nothing more.
     pub fn request_foreground_doc(&mut self, address: &DocAddress, now_ms: i64) {
-        if let Some(id) = self.local_peer_id(address)
-            && !self.doc_sync.is_load_in_flight(&id)
-            && !self.doc_sync.is_permanently_deleted(&id)
-        {
-            if self.has_local_state(&id) {
-                self.ensure_loaded_doc_synced(&id, now_ms);
-            } else if self.doc_sync.begin_remote_load(&id) == Ok(true) {
+        let Some(id) = self.local_peer_id(address) else {
+            return;
+        };
+        if self.doc_sync.is_permanently_deleted(&id) || self.doc_sync.is_load_repair_spent(&id) {
+            return;
+        }
+        let gap = self.doc_sync.has_subscription_gap(&id);
+        if self.doc_sync.is_load_in_flight(&id) {
+            if gap {
+                // The answer can be older than the gap: one diff follows it.
+                self.doc_sync.mark_stale_reload_needed(&id);
+            }
+        } else if self.has_local_state(&id) {
+            if gap && self.is_sync_ready() && self.doc_sync.is_synced(&id) {
                 self.dispatch_incremental_load(&id, now_ms);
+            } else {
+                self.ensure_loaded_doc_synced(&id, now_ms);
+            }
+        } else if self.doc_sync.begin_remote_load(&id) == Ok(true) {
+            self.dispatch_incremental_load(&id, now_ms);
+        }
+    }
+
+    /// Send the pending deletes, and start reconciliation for the Web replica documents that
+    /// still need a receipt. A replica that becomes the writer restores both while it is ready.
+    pub fn poll_web_reconciliation<'a>(
+        &mut self,
+        dirty: impl IntoIterator<Item = &'a str>,
+        now_ms: i64,
+    ) {
+        if !self.web_replica || !self.is_sync_ready() {
+            return;
+        }
+        // A delete that the server refused waits for the next connection.
+        self.dispatch_pending_deletes(now_ms, false);
+        for doc_id in dirty {
+            if self.doc_sync.needs_reconcile_push(doc_id)
+                && !self.doc_sync.is_load_in_flight(doc_id)
+                && !self.doc_sync.is_load_repair_spent(doc_id)
+                && self.has_local_state(doc_id)
+            {
+                self.dispatch_incremental_load(doc_id, now_ms);
             }
         }
     }
@@ -132,7 +172,6 @@ impl WorkspaceSession {
         self.doc_sync.catalog.settled(id)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn requeue_catalog_docs_after_release(&mut self, ids: Vec<String>) {
         for id in ids {
             self.doc_sync.catalog.enqueue(&id, READY_AT);
@@ -154,7 +193,11 @@ impl WorkspaceSession {
         match catalog.loads.get_mut(id) {
             Some(owner @ LoadOwner::Cold) => {
                 *owner = LoadOwner::Promoted;
+                let gap = self.doc_sync.has_subscription_gap(id);
                 self.doc_sync.mark_load_in_flight(id);
+                if gap {
+                    self.doc_sync.mark_stale_reload_needed(id);
+                }
             }
             Some(LoadOwner::Promoted | LoadOwner::Foreground { .. }) => {}
             Some(LoadOwner::Cancelling) | None => {
@@ -224,6 +267,12 @@ impl WorkspaceSession {
             if self.doc_sync.is_permanently_deleted(&id) {
                 continue;
             }
+            if self.doc_sync.is_load_blocked(&id, now_ms) {
+                if let Some(&until) = self.doc_sync.limited_loads.get(&id) {
+                    self.doc_sync.catalog.enqueue(&id, until);
+                }
+                continue;
+            }
             if self.catalog_foreground_held(&id)
                 || self.doc_sync.has_pending_push(&id)
                 || self.doc_sync.is_load_in_flight(&id)
@@ -238,12 +287,16 @@ impl WorkspaceSession {
             };
             match peer.load(address, now_ms) {
                 Ok(()) => {
+                    // The load subscribes again before it reads.
+                    if let Some(entry) = self.doc_sync.entries.get_mut(&id) {
+                        entry.subscription_gap = false;
+                    }
                     self.doc_sync.catalog.loads.insert(id, LoadOwner::Cold);
                 }
                 Err(RemoteError::RateLimited { retry_after_ms }) => {
-                    self.doc_sync
-                        .catalog
-                        .retry(&id, now_ms, Some(retry_after_ms.unwrap_or(0)));
+                    self.doc_sync.limit_load(&id, retry_after_ms, now_ms);
+                    let wait = retry_after_ms.unwrap_or(RATE_LIMIT_WAIT_MS);
+                    self.doc_sync.catalog.retry(&id, now_ms, Some(wait));
                     break;
                 }
                 Err(RemoteError::TransientNetwork) => {
@@ -289,7 +342,7 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    fn catalog_foreground_held(&self, id: &str) -> bool {
+    pub(super) fn catalog_foreground_held(&self, id: &str) -> bool {
         self.open_docs.contains_key(id)
             || self.unopened_unpushed_docs.contains_key(id)
             || self.doc_sync.catalog.held.contains(id)
@@ -305,6 +358,7 @@ impl WorkspaceSession {
     }
 
     pub(super) fn catalog_connected(&mut self, now_ms: i64) {
+        self.doc_sync.end_load_blocks();
         if self.doc_sync.catalog.enabled {
             let catalog = &mut self.doc_sync.catalog;
             catalog.disconnect();
@@ -400,16 +454,28 @@ impl WorkspaceSession {
         }
     }
 
+    /// Stop the loads and the pushes of a document whose permission was revoked.
     pub(super) fn catalog_revoke_document(&mut self, id: &str) {
         self.remove_doc_image_blob_refs(id);
-        if !self.doc_sync.catalog.enabled {
-            return;
-        }
-        let catalog = &mut self.doc_sync.catalog;
-        catalog.revoke_doc(id);
-        if let Some(owner) = catalog.loads.get_mut(id) {
+        self.doc_sync.on_doc_permission_revoked(id);
+        if let Some(owner) = self.doc_sync.catalog.loads.get_mut(id) {
             // The denial may concern a concurrent push. Wait for the load to end.
             *owner = LoadOwner::Cancelling;
+        }
+    }
+
+    /// End the subscriptions of evicted pages that no view and no catalog load still follows.
+    pub(crate) fn unsubscribe_evicted_docs(&mut self, ids: &[String]) {
+        let addresses: Vec<DocAddress> = ids
+            .iter()
+            .filter(|id| !self.catalog_foreground_held(id))
+            .filter_map(|id| self.doc_address(id))
+            .collect();
+        if !addresses.is_empty()
+            && self.is_sync_ready()
+            && let Some(peer) = &mut self.sync
+        {
+            let _ = peer.unsubscribe(&addresses, self.directory.now_ms());
         }
     }
 
@@ -422,7 +488,8 @@ impl WorkspaceSession {
         }
     }
 
-    /// True when the catalogue consumed the terminal response on its own.
+    /// True when the catalogue consumed the terminal response on its own, or no request of this
+    /// session waits for it.
     pub(super) fn catalog_terminal(
         &mut self,
         id: &str,
@@ -495,7 +562,8 @@ impl WorkspaceSession {
                 catalog.fail(id);
             }
         } else if let Some(PeerFailureReason::RateLimited { retry_after_ms }) = failure {
-            catalog.retry(id, now_ms, Some(retry_after_ms.unwrap_or(0)));
+            let wait = retry_after_ms.unwrap_or(RATE_LIMIT_WAIT_MS);
+            catalog.retry(id, now_ms, Some(wait));
         } else if matches!(failure, Some(PeerFailureReason::TransientNetwork)) {
             catalog.retry(id, now_ms, None);
         } else {
@@ -592,7 +660,15 @@ impl WorkspaceSession {
         match op {
             PeerOperation::Load | PeerOperation::Subscribe => {
                 if let Some(id) = doc_id {
+                    // A failed subscription tells nothing about a repair that is out.
+                    let is_out = self.doc_sync.is_load_in_flight(id);
                     self.doc_sync.on_load_request_failed(id);
+                    if is_out
+                        && op == PeerOperation::Load
+                        && *reason == PeerFailureReason::TransientNetwork
+                    {
+                        self.doc_sync.renew_lost_repair(id);
+                    }
                 }
             }
             PeerOperation::InspectInventory => {

@@ -196,7 +196,7 @@ impl Catalog {
         let cursor = store.docs.cursor();
         let rebuild = self.meta_revision != Some(revision)
             || self.last_today != today
-            || self.doc_cursor.is_some_and(|(id, _)| id != cursor.0);
+            || self.doc_cursor.is_some_and(|(id, ..)| id != cursor.0);
         let mut changed = BTreeSet::new();
         if !rebuild && self.doc_cursor == Some(cursor) {
             return changed;

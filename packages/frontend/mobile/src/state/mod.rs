@@ -19,6 +19,7 @@ mod notices;
 mod page_chrome;
 mod page_session;
 mod settings;
+mod stored_pages;
 mod text_field;
 mod workspace;
 
@@ -89,6 +90,9 @@ pub use settings::{
     EDITOR_VERSION_ROW_ID, ExperimentalFlag, SettingRowInteraction, SettingsGroupId,
     SettingsOthersLink, SettingsPromoLink, SettingsState, ThemePreference,
 };
+pub(crate) use stored_pages::PageLoad;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use stored_pages::StoredPage;
 pub use text_field::FieldScroll;
 pub(crate) use text_field::{CaretMove, SEARCH_TEXT_SIZE, TextFieldMut, utf16_to_byte};
 pub use workspace::{
@@ -311,6 +315,8 @@ pub struct MobileAppState {
     pub(crate) workspace_visit: u64,
     pub active_tab: MobileTab,
     pub route: MobileRoute,
+    /// Number of route changes, and the route of the last one.
+    pub(crate) route_visit: (u64, MobileRoute),
     pub active_sheet: MobileSheet,
     /// Retains the sheet kind while its closing transition finishes so content never flashes empty.
     pub closing_sheet: Option<MobileSheet>,

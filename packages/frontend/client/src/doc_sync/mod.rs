@@ -14,7 +14,11 @@ mod coalesce;
 mod drive;
 pub(crate) mod driver;
 mod flush_queue;
+#[cfg(all(test, feature = "cloud-sync"))]
+mod foreground_load_tests;
 mod invalidation;
+#[cfg(feature = "cloud-sync")]
+mod load_blocks;
 #[cfg(all(test, feature = "cloud-sync"))]
 mod realtime_tests;
 #[cfg(not(target_family = "wasm"))]
@@ -28,8 +32,9 @@ pub use catalog::{CatalogDocWrite, CatalogInvalidation};
 pub use coalesce::HELD_PUSH_MAX_WAIT_MS;
 pub use drive::{SyncWaiter, SyncWake, WsEvent};
 pub(crate) use driver::is_non_empty_update;
+#[cfg(all(test, feature = "cloud-sync"))]
+pub(crate) use realtime_tests::{catalog_session, catalog_system_ready, typed_states};
 
-#[cfg(any(feature = "cloud-sync", not(target_family = "wasm"), test))]
 pub(crate) fn parse_table_doc_id(
     doc_id: &str,
     user_id: &str,
@@ -67,6 +72,19 @@ pub enum DocSyncPhase {
         acked: bool,
         tombstone_cleared: bool,
     },
+}
+
+/// The one full load that a page can use to repair a bad server answer.
+#[cfg_attr(not(feature = "cloud-sync"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum LoadRepair {
+    #[default]
+    Available,
+    /// The next load of the document asks for the full state.
+    Due,
+    /// The full load went out. The document sends no other load until an answer applies, a view
+    /// asks again, the server has a new state, or the connection ends.
+    Spent,
 }
 
 /// Unified sync state for one document (workspace root, `db$*` table, or subdocument).
@@ -112,6 +130,12 @@ pub struct DocSyncEntry {
     /// Set when `DocTimestampsLoaded` reports a newer server timestamp while a load is already in
     /// flight, triggering a follow-up reload once the in-flight load finishes.
     pub stale_reload_needed: bool,
+    /// Whether a bad server answer can still get the one full load that repairs it.
+    #[cfg_attr(not(feature = "cloud-sync"), allow(dead_code))]
+    pub(super) load_repair: LoadRepair,
+    /// The subscription ended after the last load went out, so broadcasts can be missing.
+    #[cfg_attr(not(feature = "cloud-sync"), allow(dead_code))]
+    pub(super) subscription_gap: bool,
 }
 
 impl DocSyncEntry {
@@ -199,6 +223,9 @@ pub struct DocSyncCoordinator {
     coalescer: coalesce::PushCoalescer,
     #[cfg(feature = "cloud-sync")]
     catalog: catalog::CatalogSyncScheduler,
+    /// The documents whose load the server limited, and the time when the next one can go out.
+    #[cfg(feature = "cloud-sync")]
+    limited_loads: BTreeMap<String, i64>,
 }
 
 impl DocSyncCoordinator {
@@ -423,7 +450,9 @@ impl DocSyncCoordinator {
     }
 
     pub fn mark_load_in_flight(&mut self, doc_id: &str) {
-        self.entry_mut(doc_id).load_in_flight = true;
+        let entry = self.entry_mut(doc_id);
+        entry.load_in_flight = true;
+        entry.subscription_gap = false;
         self.sync_phase_candidates(doc_id);
     }
 
@@ -444,6 +473,41 @@ impl DocSyncCoordinator {
         let entry = self.entry_mut(doc_id);
         entry.load_failed = true;
         entry.idle_settled = false;
+    }
+
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn is_load_repair_spent(&self, doc_id: &str) -> bool {
+        self.entry(doc_id)
+            .is_some_and(|e| e.load_repair == LoadRepair::Spent)
+    }
+
+    /// Arrange the full load that may repair a bad answer. Return false when it is already used.
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn take_load_repair(&mut self, doc_id: &str) -> bool {
+        let entry = self.entry_mut(doc_id);
+        let free = entry.load_repair == LoadRepair::Available;
+        if free {
+            entry.load_repair = LoadRepair::Due;
+        }
+        free
+    }
+
+    /// Mark an arranged repair as used: its full load went out, or the bad answer was a full one.
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn spend_due_load_repair(&mut self, doc_id: &str) {
+        if let Some(entry) = self.entries.get_mut(doc_id)
+            && entry.load_repair == LoadRepair::Due
+        {
+            entry.load_repair = LoadRepair::Spent;
+        }
+    }
+
+    /// Allow another repair: an answer applied, a view asks again, or the server has a new state.
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn allow_load_repair(&mut self, doc_id: &str) {
+        if let Some(entry) = self.entries.get_mut(doc_id) {
+            entry.load_repair = LoadRepair::Available;
+        }
     }
 
     pub fn mark_stale_reload_needed(&mut self, doc_id: &str) {
@@ -625,6 +689,47 @@ impl DocSyncCoordinator {
         }
         entry.advance_acked_prefix();
         self.settle_acknowledged_pushes(doc_id);
+    }
+
+    /// True when neither the server nor the next flush still needs the open page of `doc_id`.
+    pub(crate) fn can_evict_doc(&self, doc_id: &str) -> bool {
+        #[cfg(feature = "cloud-sync")]
+        if self.catalog.has_work(doc_id) {
+            return false;
+        }
+        self.entries.get(doc_id).is_none_or(|entry| {
+            !entry.has_pending_remote_push()
+                && !entry.load_in_flight
+                && !entry.load_failed
+                && !entry.write_failed
+                && !entry.stale_reload_needed
+                && !entry.server_has_state
+                && entry.abandoned_push_seq.is_none()
+                && entry.out_of_order_acks.is_empty()
+                && !matches!(
+                    entry.phase,
+                    DocSyncPhase::LoadingRemote { .. } | DocSyncPhase::PendingRemoteDelete { .. }
+                )
+        })
+    }
+
+    /// Return a clean page to `Idle` after its session closed. The entry keeps its push numbers
+    /// and receipts, and the page loads its missing updates when it opens again.
+    pub(crate) fn on_doc_evicted(&mut self, doc_id: &str) {
+        if let Some(entry) = self.entries.get_mut(doc_id)
+            && entry.phase == DocSyncPhase::Synced
+        {
+            entry.phase = DocSyncPhase::Idle;
+            entry.idle_settled = true;
+        }
+    }
+
+    /// Record a server state that went to the store while the page was not open. The store holds
+    /// it, but the page has no live subscription, so the entry never becomes `Synced` here.
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn on_cold_doc_persisted(&mut self, doc_id: &str, timestamp: i64) {
+        self.on_doc_loaded(doc_id, timestamp);
+        self.on_doc_evicted(doc_id);
     }
 
     /// Insert a late push whose SQLite row this session wrote.

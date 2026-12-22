@@ -20,14 +20,13 @@ mod links;
 mod restore;
 
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use affine_client::{
-    ClientError, ClientResult, DEFAULT_CLOUD_SERVER_ID, DirectKind, HostBridge, HostKind, Origin,
-    Scope, SqliteSyncHost, SqliteWorkspaceStore, WsHandle,
+    ClientError, ClientResult, DEFAULT_CLOUD_SERVER_ID, DirectKind, HostBridge, HostKind,
+    LiveDocReader, Origin, Scope, SqliteSyncHost, SqliteWorkspaceStore, WsHandle,
     doc_sync::SyncWake,
     remote::{BlobPort, DocumentPeer},
 };
@@ -41,7 +40,7 @@ use links::{evict_pages, linked_workspace, select_key};
 
 use crate::{
     MobileShellView, MobileWorkspaceBridge,
-    state::{DocMode, MobileRoute, WorkspaceData, WorkspaceSummary, workspace_account_scope},
+    state::{DocMode, WorkspaceData, WorkspaceSummary, workspace_account_scope},
 };
 
 /// The user ID and server URL of a local workspace session, as `0.27.5` stores them.
@@ -179,10 +178,8 @@ struct Mounted {
     key: WorkspaceKey,
     store: Arc<SqliteWorkspaceStore>,
     sync: SqliteSyncHost,
-    /// Pages that loaded from SQLite into the session.
-    hydrated: HashSet<String>,
-    /// Shown page whose last load failed, so the shell does not retry it on every frame.
-    failed: Option<String>,
+    /// Reads the pages of the store while a sync tick holds the session.
+    reader: LiveDocReader,
     release: Option<Box<dyn FnOnce()>>,
 }
 
@@ -393,40 +390,15 @@ impl HostSyncBridge {
         shell.ingest_native_media(request, input, now_ms, cx)
     }
 
-    /// Load the page that the shell shows from SQLite before it renders. A page loads once; a
-    /// page whose load failed loads again when the shell shows it the next time. Returns `true`
-    /// when a page loaded.
-    pub fn hydrate_shown_page(&mut self, shell: &mut MobileShellView, now_ms: i64) -> bool {
-        let Some(mounted) = self.mounted.as_mut() else {
-            return false;
-        };
-        // Load only into the mounted workspace while the shell shows it.
-        if mounted.key != WorkspaceKey::of(shell.state.active_workspace()) {
-            return false;
-        }
-        let shown = match &shell.state.route {
-            MobileRoute::Page(doc_id) => Some(doc_id.clone()),
-            _ => None,
-        };
-        if mounted.failed.is_some() && mounted.failed != shown {
-            mounted.failed = None;
-        }
-        let Some(doc_id) = shown else {
-            return false;
-        };
-        if mounted.failed.is_some() || mounted.hydrated.contains(&doc_id) {
-            return false;
-        }
-        match shell.hydrate_connected_doc(&doc_id, now_ms) {
-            Ok(loaded) => {
-                mounted.hydrated.insert(doc_id);
-                loaded
-            }
-            Err(_) => {
-                mounted.failed = Some(doc_id);
-                false
-            }
-        }
+    /// Ask for the page that the shell shows. The call waits for no SQLite read and for no sync
+    /// tick: the page shows in a later frame, and a page whose load failed loads again when the
+    /// shell shows it the next time. Returns `true` when the session held the page and its
+    /// content shows now.
+    pub fn hydrate_shown_page(&mut self, shell: &mut MobileShellView, _now_ms: i64) -> bool {
+        self.mounted
+            .as_ref()
+            .is_some_and(|mounted| mounted.key == WorkspaceKey::of(shell.state.active_workspace()))
+            && shell.show_connected_page()
     }
 
     /// Commit the shell's edits to the mounted store now. Returns the number of written rows.
@@ -435,6 +407,15 @@ impl HostSyncBridge {
             return Err(ClientError::Store("no workspace is mounted".into()));
         }
         shell.flush_connected_workspace(now_ms)
+    }
+
+    /// Whether a commit or a page load of the mounted workspace runs. The store stays attached
+    /// until it ends, so [`Self::write_detached`] fails for the mounted workspace.
+    pub fn has_pending_work(&self, shell: &MobileShellView) -> bool {
+        shell
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.has_pending_work())
     }
 
     /// Run a write on a listed local workspace. If the shell holds the store, commit
@@ -1720,6 +1701,34 @@ mod tests {
                 .unwrap()
         });
         assert_ne!(req1, 0, "editor picker take must succeed on writable page");
+        // A switch waits for the page load and the tick that the shown page started.
+        let wait_for_page_load = |id: &str| {
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    loop {
+                        platform.run_until_parked();
+                        let is_busy = app
+                            .update(|cx| {
+                                window.update(cx, |shell, _, _| {
+                                    !shell.is_connected_page_ready(id)
+                                        || shell
+                                            .connection
+                                            .as_ref()
+                                            .is_some_and(|c| c.has_pending_work())
+                                })
+                            })
+                            .unwrap();
+                        if !is_busy {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the page load and its sync tick must end");
+            });
+        };
+        wait_for_page_load("cloud-doc");
 
         // 2. Current cloud workspace is revoked via `sealed`, switching active workspace to local
         //    fallback while `HostSyncBridge` still has the old cloud store mounted (before next frame).
@@ -1819,6 +1828,7 @@ mod tests {
                 })
                 .unwrap();
         });
+        wait_for_page_load("local-doc");
         headless.request_frame();
         platform.run_until_parked();
         app.update(|cx| {
@@ -1841,6 +1851,82 @@ mod tests {
 
         drop(bridge);
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_detached_store_ends_its_page_reads_and_the_next_mount_reads_again() {
+        let dir = std::env::temp_dir().join(affine_client::random_uuid_v4().unwrap());
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let db = resolve_workspace_db_path(&dir, "workspace", "local", "ws-local").unwrap();
+        seed_page_db(runtime.handle(), &db, "ws-local", "local-doc");
+        let state = seed_showcase_state(Locale::En, ThemeMode::Light, "2026-12-10");
+        let platform = HeadlessPlatform::new(390, 844, 1.0);
+        let window = Rc::new(RefCell::new(None));
+        let slot = window.clone();
+        let app = Application::with_platform(platform.clone()).run_embedded(move |cx| {
+            register_mobile_fonts(cx).unwrap();
+            let shell =
+                |_: &mut Window, cx: &mut ui::App| cx.new(|cx| MobileShellView::new(state, cx));
+            *slot.borrow_mut() = Some(cx.open_window(WindowOptions::default(), shell).unwrap());
+        });
+        let mount = BlobMount {
+            platform,
+            app,
+            window: window.borrow_mut().take().unwrap(),
+            completed: Rc::default(),
+        };
+        let mut bridge = HostSyncBridge::new(Box::new(TestRuntime(runtime.clone())), &dir);
+        let local = [LocalWorkspace {
+            space_id: "ws-local".into(),
+            name: "Local".into(),
+        }];
+        let wait = || {
+            mount.wait_for(&runtime, || {
+                mount.update(|shell, _| {
+                    let busy = shell
+                        .connection
+                        .as_ref()
+                        .is_some_and(|c| c.has_pending_work());
+                    shell.is_connected_page_ready("local-doc") && !busy
+                })
+            });
+        };
+        mount.update(|shell, cx| {
+            bridge.mount(shell, &local, 1_000, cx).unwrap();
+            shell.state.open_document("local-doc", 1_000.0);
+            bridge.hydrate_shown_page(shell, 1_000);
+        });
+        wait();
+
+        let reader = bridge.mounted.as_ref().unwrap().reader.clone();
+        assert!(reader.is_open());
+        let lease = reader.lease();
+        mount.update(|shell, cx| {
+            bridge
+                .write_detached(shell, "ws-local", 2_000, cx, |_| {
+                    assert!(!reader.is_open(), "the write owns the database file");
+                    let keys = ["local-doc".to_owned()];
+                    assert!(lease.read_docs(&keys).is_err());
+                })
+                .unwrap();
+            bridge.hydrate_shown_page(shell, 2_000);
+        });
+        wait();
+        assert!(!reader.is_open());
+        let next = bridge.mounted.as_ref().unwrap().reader.lease();
+        let stored = next.read_docs(&["local-doc".to_owned()]).unwrap();
+        assert!(stored.contains_key("local-doc"));
+
+        drop(next);
+        drop(bridge);
+        drop(mount);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

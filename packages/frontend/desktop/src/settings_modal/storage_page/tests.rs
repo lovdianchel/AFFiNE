@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use affine_i18n::Key;
@@ -18,13 +18,13 @@ use ui_i18n::Locale;
 use ui_tokens::ThemeMode;
 use y_octo::{Any, DocOptions, Value};
 
-use super::{backup_allowed, blobs::PAGE_SIZE};
+use super::{backup_allowed, blobs::PAGE_SIZE, export::BackupKind};
 use crate::{
     DesktopAppState,
     doc_store::{DesktopDocStore, DocHydrationState},
     register_desktop_fonts,
     settings_modal::{file_save::replace_file, pages::Page, tests::Session},
-    workbench::{DesktopShellView, LocalDocStore, StoredBlobs, StoredWorkspaces},
+    workbench::{DesktopShellView, LocalDocStore, StoredBlobReader, StoredBlobs, StoredWorkspaces},
 };
 
 pub(super) const NOW: i64 = 1_764_400_000_000;
@@ -277,6 +277,8 @@ struct BlobStore {
     deleted: RefCell<Vec<String>>,
     /// Calls that read blob bytes.
     byte_reads: std::cell::Cell<usize>,
+    /// Blobs that a [`LocalDocStore::blob_reader`] gave.
+    reader_blobs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LocalDocStore for BlobStore {
@@ -290,6 +292,16 @@ impl LocalDocStore for BlobStore {
             .get(workspace_id)
             .cloned()
             .unwrap_or_default()
+    }
+    fn blob_reader(&self, workspace_id: &str) -> Option<StoredBlobReader> {
+        let blobs = self.blobs.borrow().get(workspace_id)?.clone();
+        let given = self.reader_blobs.clone();
+        Some(Box::new(move |give| {
+            blobs.into_iter().try_for_each(|(id, bytes)| {
+                given.fetch_add(1, Ordering::SeqCst);
+                give(id, bytes.to_vec())
+            })
+        }))
     }
     fn list_blob_metadata(&self, workspace_id: &str) -> anyhow::Result<Vec<(String, u64)>> {
         let blobs = self.blobs.borrow();
@@ -433,6 +445,39 @@ fn local_storage_session_with_files(
     session.click(Page::Storage.id());
     session.run_until_parked();
     (session, store, workspace_id, live)
+}
+
+#[test]
+fn an_export_reads_the_local_files_only_in_its_background_step() {
+    let files = ["stored-a", "stored-b", "stored-c"];
+    for (kind, expected) in [(BackupKind::Full, &files[..]), (BackupKind::Quick, &[])] {
+        let (session, store, _, _) = local_storage_session_with_files(ThemeMode::Light, &files);
+        let export = session.shell(|view, _, cx| view.export_active_workspace(kind, cx).unwrap());
+        assert_eq!(store.byte_reads.get(), 0, "{kind:?}");
+        assert_eq!(store.reader_blobs.load(Ordering::SeqCst), 0, "{kind:?}");
+        let backup = std::thread::spawn(move || export().unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(store.byte_reads.get(), 0, "{kind:?}");
+        assert_eq!(
+            store.reader_blobs.load(Ordering::SeqCst),
+            expected.len(),
+            "{kind:?}"
+        );
+        let nonce = blocksuite_playground_doc::try_random_client_id().unwrap();
+        let path = std::env::temp_dir().join(format!("affine-files-{nonce:x}.affine"));
+        std::fs::write(&path, &backup.bytes).unwrap();
+        let (reopened, _) = crate::sqlite_loader::open_sqlite_workspace(&path).unwrap();
+        let blobs = reopened
+            .sqlite_backing
+            .as_ref()
+            .unwrap()
+            .load_all_blobs()
+            .unwrap();
+        let keys: Vec<_> = blobs.iter().map(|(key, _, _)| key.as_str()).collect();
+        assert_eq!(keys, expected, "{kind:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 #[test]

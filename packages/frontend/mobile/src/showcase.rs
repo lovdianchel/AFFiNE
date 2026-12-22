@@ -425,6 +425,7 @@ pub fn seed_showcase_state(locale: Locale, theme: ThemeMode, today_date: &str) -
         workspace_visit: 0,
         active_tab: MobileTab::Home,
         route: MobileRoute::Home,
+        route_visit: (0, MobileRoute::Home),
         active_sheet: MobileSheet::None,
         closing_sheet: None,
         contrib_sub_overlay_active: false,

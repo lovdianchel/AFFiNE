@@ -1,7 +1,7 @@
-use affine_store::{DocAddress, PeerSyncEvent};
+use affine_store::{CommitReceipt, DocAddress, LocalSeq, PeerSyncEvent};
 use blocksuite_playground_doc::session::PageDocSession;
 
-use crate::{WorkspaceSession, WorkspaceSyncProgress, WorkspaceSyncStatus};
+use crate::{WorkspaceSession, WorkspaceSyncProgress, WorkspaceSyncStatus, remote::RemoteError};
 
 #[cfg(not(target_family = "wasm"))]
 use super::realtime_tests::{catalog_peer, catalog_root};
@@ -41,6 +41,34 @@ fn web_status_waits_for_inventory_only_after_enabling_catalog() {
     assert_eq!(
         session.sync_status(),
         WorkspaceSyncStatus::Syncing { pending_updates: 0 }
+    );
+}
+
+#[test]
+fn ready_web_replica_sends_restored_deletes_once_until_the_server_answers() {
+    let (mut session, peer) = catalog_session(1, None);
+    catalog_system_ready(&mut session);
+    let address = session.doc_address(PAGE).unwrap();
+    session.restore_web_replica_mutations([], [PAGE.to_owned()]);
+    let deletes = || peer.with(|s| std::mem::take(&mut s.deletes));
+    assert!(deletes().is_empty());
+    session.poll_web_reconciliation([], 5);
+    assert_eq!(deletes(), std::slice::from_ref(&address));
+    session.poll_web_reconciliation([], 6);
+    assert!(deletes().is_empty(), "the delete is in flight");
+
+    peer.with(|s| {
+        s.events.push(PeerSyncEvent::RequestFailed {
+            operation: affine_store::PeerOperation::Delete,
+            address: Some(address),
+            reason: affine_store::PeerFailureReason::QuotaExceeded,
+        });
+    });
+    session.process_sync_events(7).unwrap();
+    session.poll_web_reconciliation([], 8);
+    assert!(
+        deletes().is_empty(),
+        "a refused delete waits for a new connection"
     );
 }
 
@@ -92,14 +120,23 @@ fn cancelled_cold_load_of_an_evicted_page_does_not_leave_a_failure() {
     session.process_sync_events(6).unwrap();
     session.set_background_paused(false);
     session.poll_catalog(7).unwrap();
-    catalog_loaded(&peer, address, &payload, 10);
+    catalog_loaded(&peer, address.clone(), &payload, 10);
     session.process_sync_events(8).unwrap();
     let write = session.pending_catalog_writes().pop().unwrap();
     session.confirm_cold_doc_persisted(&write);
-    session.register_loaded_doc(PAGE, page);
     assert_eq!(
         session.workspace_sync_progress(&[]),
-        Some(WorkspaceSyncProgress::Synced)
+        Some(WorkspaceSyncProgress::Synced),
+        "closed"
+    );
+    session.register_loaded_doc(PAGE, page);
+    session.ensure_loaded_doc_synced(PAGE, 9);
+    catalog_loaded(&peer, address, &[0, 0], 10);
+    session.process_sync_events(10).unwrap();
+    assert_eq!(
+        session.workspace_sync_progress(&[]),
+        Some(WorkspaceSyncProgress::Synced),
+        "open again"
     );
 }
 
@@ -131,6 +168,61 @@ fn held_pages_do_not_use_cold_slots_and_are_requeued_when_released() {
     session.set_catalog_foreground(&[]);
     session.poll_catalog(6).unwrap();
     peer.with(|s| assert_eq!(s.loads.as_slice(), std::slice::from_ref(&address)));
+}
+
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn web_release_frees_stored_receipts_so_the_next_unpushed_page_gets_its_turn() {
+    const BATCH: usize = 16;
+    let (mut session, peer) = catalog_session(BATCH + 1, None);
+    catalog_system_ready(&mut session);
+    let ids: Vec<_> = (0..=BATCH).map(|i| format!("doc-{i:05}")).collect();
+    session.restore_web_replica_mutations(ids.clone(), []);
+    let state = typed_states(&["local"]).remove(0);
+    for id in &ids[..BATCH] {
+        let mut page = PageDocSession::new(id, 7).unwrap();
+        page.apply_remote_update_v1(&state).unwrap();
+        session.register_unopened_unpushed_doc(id.clone(), page);
+    }
+    assert!(session.unpushed_subdocs_to_hydrate(BATCH).is_empty());
+
+    session.poll_web_reconciliation(ids.iter().map(String::as_str), 5);
+    for id in &ids[..BATCH] {
+        catalog_loaded(&peer, session.doc_address(id).unwrap(), &state, 6);
+    }
+    session.process_sync_events(6).unwrap();
+    assert_eq!(peer.with(|s| s.pushes.len()), BATCH);
+    session.release_settled_unopened_docs();
+    assert_eq!(
+        session.unopened_unpushed_docs.len(),
+        BATCH,
+        "no receipt yet"
+    );
+
+    session.note_doc_write_queued(&ids[0], 1);
+    for id in &ids[..BATCH] {
+        let receipt = CommitReceipt {
+            address: session.doc_address(id).unwrap(),
+            seq: LocalSeq(1),
+        };
+        peer.with(|s| {
+            s.events.push(PeerSyncEvent::Committed {
+                receipt,
+                timestamp_ms: 7,
+            });
+        });
+    }
+    session.process_sync_events(7).unwrap();
+    // The host stores the changes that the answers brought.
+    session.drain_persist_updates();
+    session.release_settled_unopened_docs();
+    let held: Vec<_> = session.unopened_unpushed_docs.keys().collect();
+    assert_eq!(held, [&ids[0]], "its last write is not stored yet");
+    assert_eq!(session.unpushed_subdocs_to_hydrate(BATCH), ids[BATCH..]);
+
+    session.confirm_doc_write_persisted(&ids[0], 1);
+    session.release_settled_unopened_docs();
+    assert!(session.unopened_unpushed_docs.is_empty());
 }
 
 #[test]
@@ -557,5 +649,64 @@ mod sqlite {
         let (mut reopened, peer) = open(&store, 6).await;
         send_inventory(&mut reopened, &peer, address.clone(), 0, 7);
         peer.with(|s| assert_eq!(s.loads.as_slice(), std::slice::from_ref(&address)));
+    }
+}
+
+#[test]
+fn a_rate_limit_of_a_page_holds_its_foreground_and_its_background_load() {
+    // The page starts in one of the two and goes on in one of them.
+    let paths = [(true, false), (false, true), (true, true), (false, false)];
+    for (from, to) in paths {
+        for (wait, refused) in [(Some(60_000), false), (None, false), (None, true)] {
+            let case = format!("{from} to {to}, {wait:?}, refused at once {refused}");
+            let limit = |peer: &ScriptedPeer| {
+                peer.with(|s| {
+                    s.next_load_error = Some(RemoteError::RateLimited {
+                        retry_after_ms: wait,
+                    })
+                })
+            };
+            let (mut session, peer) = catalog_session(1, None);
+            catalog_system_ready(&mut session);
+            let address = session.doc_address(PAGE).unwrap();
+            let shown = std::slice::from_ref(&address);
+            if refused {
+                limit(&peer);
+            }
+            if from {
+                session.set_catalog_foreground(shown);
+            }
+            catalog_inventory(&mut session, &peer, 1, 7);
+            if from {
+                session.request_foreground_doc(&address, 7);
+            }
+            let count = || peer.with(|s| s.loads.iter().filter(|a| *a == &address).count());
+            assert_eq!(count(), 1, "{case}");
+            if !refused {
+                peer.with(|s| {
+                    s.events.push(PeerSyncEvent::RequestFailed {
+                        operation: affine_store::PeerOperation::Load,
+                        address: Some(address.clone()),
+                        reason: affine_store::PeerFailureReason::RateLimited {
+                            retry_after_ms: wait,
+                        },
+                    })
+                });
+            }
+            session.process_sync_events(7).unwrap();
+            session.set_catalog_foreground(if to { shown } else { &[] });
+            let end = 7 + wait.unwrap_or(1_000) as i64;
+            for now in [8, end - 1] {
+                if to {
+                    session.request_foreground_doc(&address, now);
+                }
+                session.process_sync_events(now).unwrap();
+                assert_eq!(count(), 1, "{case} at {now}");
+            }
+            for now in [end, end + 1] {
+                session.process_sync_events(now).unwrap();
+                assert_eq!(count(), 2, "{case} at {now}");
+            }
+        }
     }
 }

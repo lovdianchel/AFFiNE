@@ -88,6 +88,8 @@ pub use wasm_entry::{
     refresh_web_desktop_language, register_web_desktop_font, wasm_desktop_main,
     web_desktop_missing_language_pools, web_desktop_workspace_ids,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use workbench::StoredBlobReader;
 pub use workbench::{
     DesktopAppState, DesktopModal, DesktopShellView, DocInspectorTab, LOCAL_REGISTRY_WORKSPACE_ID,
     LocalDocStore, LocalWorkspaces, StoredDocs, StoredWorkspaces,

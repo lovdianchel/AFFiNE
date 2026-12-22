@@ -32,6 +32,8 @@ pub use contributions::{
 pub use playground::HistoryGroupId;
 #[cfg(not(target_family = "wasm"))]
 mod connected_workspace;
+#[cfg(not(target_family = "wasm"))]
+mod created_docs;
 mod editor_awareness;
 mod explorer_model;
 mod export;
@@ -42,6 +44,8 @@ mod home_model;
 #[cfg(not(target_family = "wasm"))]
 pub mod host_sync_bridge;
 pub mod locale_format;
+#[cfg(not(target_family = "wasm"))]
+mod page_loads;
 pub mod public_reader;
 mod shell_actions;
 pub mod showcase;

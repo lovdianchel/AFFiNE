@@ -1543,6 +1543,10 @@ mod tests {
             })
             .expect("read reexport");
         assert!(has_alice, "missing {alice_doc_id} in {re_ids:?}");
+        assert!(
+            !re_ids.iter().any(|id| id == "doc-arch"),
+            "the source file holds no page: {re_ids:?}"
+        );
         assert!(has_bob, "missing {bob_doc_id} in {re_ids:?}");
 
         let _ = std::fs::remove_file(&path1);

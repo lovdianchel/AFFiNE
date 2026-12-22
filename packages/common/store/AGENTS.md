@@ -24,6 +24,10 @@ This directory belongs to the client Cargo workspace rooted at `packages/fronten
   Keep all five migration SQL strings byte-identical to `packages/frontend/native/schema/src/lib.rs`.
   Isolate cloud watermarks, durable contiguous `LocalSeq` receipt ledgers, and encrypted revocation quarantine envelopes inside `peer_clocks` via canonical `AccountScope` peer keys (`acct:v1:...`, `receipt:v1:...`, `quarantine:v1:...`) without adding tables or columns.
 
+- `SqliteDocStorage::open_live_reader` reads a database that another connection writes: one connection, `read_only`, not `immutable`, with `PRAGMA query_only = ON`.
+  `get_live_doc_readonly` reads the snapshot, the updates, and the delete tombstone of a document in one read transaction and awaits nothing else in it.
+  An open live reader can keep the WAL from a full checkpoint, so close it before the last checkpoint of a workspace.
+
 - Never scan a workspace directory for `*.db` files to discover local workspaces.
   Open only explicit allowlisted workspace identifiers.
 

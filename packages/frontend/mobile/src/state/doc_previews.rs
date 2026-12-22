@@ -224,6 +224,16 @@ impl DocPreviews {
         self.pending.remove(doc_id);
     }
 
+    /// The session no longer holds `doc_id`: its card keeps the text and checks the stored page.
+    pub(crate) fn release_live(&mut self, doc_id: &str) {
+        if let Some(entry) = self.entries.get_mut(doc_id)
+            && entry.origin == PreviewOrigin::Live
+        {
+            entry.origin = PreviewOrigin::Stored { clock_ms: None };
+            entry.confirmed = None;
+        }
+    }
+
     /// Start a new epoch for a new session: it holds no page yet, a read that started before is
     /// dropped, a failed read may run again at once, and the shown cards read again. Cards keep
     /// their text until a read answers.

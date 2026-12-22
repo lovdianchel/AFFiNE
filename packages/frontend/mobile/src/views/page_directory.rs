@@ -20,6 +20,7 @@ use playground::{
 };
 use ui::WeakEntity;
 
+use super::page_content::first_page_update;
 use crate::state::{DocMode, MobileAppState, MobileDocRecord, MobileSheet};
 
 pub(crate) type CreatedDoc = (String, Option<String>);
@@ -588,6 +589,11 @@ pub(crate) fn drain_created_docs_for_shell(
                         blocks: Vec::new(),
                     });
                     ws.summary.doc_count = ws.active_doc_count();
+                    // A page of a store shows only stored content, so a new one gets its first.
+                    let update_v1 = update_v1.or_else(|| {
+                        let doc = ws.doc(&id).filter(|_| ws.store_backed)?;
+                        first_page_update(&ws.scope.workspace_id, doc)
+                    });
                     if let Some(update_v1) = update_v1 {
                         ws.set_doc_crdt_update(&id, update_v1);
                     }

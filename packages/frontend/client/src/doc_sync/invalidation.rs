@@ -6,6 +6,22 @@ use std::collections::BTreeMap;
 use super::{DocSyncCoordinator, DocSyncPhase, INVALIDATION_COALESCE_WINDOW_MS};
 
 impl DocSyncCoordinator {
+    /// Remember that broadcasts of a loaded page can be missing from now on. A page without a load
+    /// on this connection asks for its state anyway.
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn on_unsubscribed(&mut self, doc_id: &str) {
+        if let Some(entry) = self.entries.get_mut(doc_id)
+            && (entry.load_in_flight || entry.phase == DocSyncPhase::Synced)
+        {
+            entry.subscription_gap = true;
+        }
+    }
+
+    #[cfg(feature = "cloud-sync")]
+    pub(super) fn has_subscription_gap(&self, doc_id: &str) -> bool {
+        self.entry(doc_id).is_some_and(|e| e.subscription_gap)
+    }
+
     #[cfg(feature = "cloud-sync")]
     pub(crate) fn is_repair_pending(&self) -> bool {
         self.invalidation.in_flight || self.invalidation.scheduled_at_ms.is_some()
@@ -72,6 +88,7 @@ impl DocSyncCoordinator {
                 continue;
             }
             entry.remote_ts = Some(server_ts);
+            entry.load_repair = super::LoadRepair::Available;
             advanced.push(doc_id.clone());
         }
         if self.invalidation.pending {

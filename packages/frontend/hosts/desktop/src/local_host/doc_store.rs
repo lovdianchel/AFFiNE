@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use affine_desktop::DesktopDocStore;
+use affine_desktop::{DesktopDocStore, StoredBlobReader};
 
 use super::*;
 
@@ -91,6 +91,33 @@ impl LocalDocStore for SqliteLocalStore {
             self.report(Err(error));
             Default::default()
         })
+    }
+
+    fn blob_reader(&self, workspace_id: &str) -> Option<StoredBlobReader> {
+        if !self.allows(workspace_id)
+            || self.is_quarantined(workspace_id)
+            || self.is_deleted(workspace_id)
+        {
+            return None;
+        }
+        // The media that still waits for its write is newer than the stored one.
+        let mut pending = BTreeMap::new();
+        self.for_pending_blobs(workspace_id, |id, bytes| {
+            pending.insert(id.to_owned(), bytes.to_vec());
+        });
+        let store = self.store(workspace_id);
+        let runtime = self.runtime_handle();
+        Some(Box::new(move |give| {
+            let store = store?;
+            for listed in runtime.block_on(store.storage().list_blobs())? {
+                if !pending.contains_key(&listed.key)
+                    && let Some(blob) = runtime.block_on(store.storage().get_blob(&listed.key))?
+                {
+                    give(blob.key, blob.data)?;
+                }
+            }
+            (pending.into_iter()).try_for_each(|(id, bytes)| give(id, bytes))
+        }))
     }
 
     fn put_blob(&self, workspace_id: &str, blob_id: &str, bytes: &[u8]) -> Result<()> {
@@ -396,6 +423,36 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_reader_gives_stored_and_waiting_blobs_on_another_thread() {
+        let (dir, store) = fresh("blob-reader");
+        store.put_blob("files", "stored", b"stored").unwrap();
+        store.put_blob("files", "changed", b"old").unwrap();
+        store.enqueue_blob("files", "changed", b"new").unwrap();
+        store.enqueue_blob("files", "waiting", b"waiting").unwrap();
+        let read = store.blob_reader("files").unwrap();
+        let blobs = std::thread::spawn(move || {
+            let mut blobs = Vec::new();
+            read(&mut |id, bytes| {
+                blobs.push((id, bytes));
+                Ok(())
+            })
+            .unwrap();
+            blobs.sort();
+            blobs
+        });
+        assert_eq!(
+            blobs.join().unwrap(),
+            [
+                ("changed".to_owned(), b"new".to_vec()),
+                ("stored".to_owned(), b"stored".to_vec()),
+                ("waiting".to_owned(), b"waiting".to_vec()),
+            ]
+        );
+        store.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn quarantined_and_deleted_workspaces_block_blob_reads_and_deletes() {
         let (dir, store) = fresh("quarantine-fence");
         store.put_blob("isolated", "kept", b"kept").unwrap();
@@ -414,6 +471,7 @@ mod tests {
 
         assert!(store.list_blob_metadata("isolated").unwrap().is_empty());
         assert!(store.load_blobs("isolated").is_empty());
+        assert!(store.blob_reader("isolated").is_none());
         assert!(store.delete_blob("isolated", "kept").is_err());
         assert!(store.put_blob("isolated", "new", b"new").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"damaged");
@@ -422,6 +480,7 @@ mod tests {
         assert!(store.is_deleted("gone"));
         assert!(store.list_blob_metadata("gone").unwrap().is_empty());
         assert!(store.load_blobs("gone").is_empty());
+        assert!(store.blob_reader("gone").is_none());
         assert!(store.delete_blob("gone", "old").is_err());
         assert!(store.put_blob("gone", "new", b"new").is_err());
         assert!(!store.allows("gone"));

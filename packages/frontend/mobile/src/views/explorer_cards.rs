@@ -536,6 +536,23 @@ impl MobileShellView {
                     .request_trash_doc_scoped(&ws_id, &doc_id, trigger.as_deref(), now)
             }
             MENU_DUPLICATE => {
+                #[cfg(not(target_family = "wasm"))]
+                if self.connection.is_some()
+                    && self
+                        .state
+                        .active_workspace()
+                        .doc_crdt_revision(&doc_id)
+                        .is_none()
+                    && !self.is_connected_page_ready(&doc_id)
+                {
+                    let source = doc_id.clone();
+                    self.after_connected_page(&doc_id, move |shell, now| {
+                        if shell.state.home.explorer_action_doc.as_ref() == Some(&source) {
+                            shell.perform_explorer_menu_action(MENU_DUPLICATE, now);
+                        }
+                    });
+                    return false;
+                }
                 let result = (|| {
                     let ws = self.state.active_workspace();
                     let mut doc = ws.doc(&doc_id)?.clone();
@@ -558,15 +575,7 @@ impl MobileShellView {
                             .encode_update_v1()
                             .ok()?
                     } else {
-                        let mut source =
-                            playground::room_client::DocState::new(&ws_id, seed).ok()?;
-                        super::page_editor::load_doc_into_playground_state(
-                            &mut source,
-                            &ws_id,
-                            &doc,
-                            None,
-                        );
-                        source.workspace.page(&doc_id)?.encode_update_v1().ok()?
+                        super::page_content::first_page_update(&ws_id, &doc)?
                     };
                     let mut copy = PageDocSession::new(&id, try_random_client_id().ok()?).ok()?;
                     copy.apply_remote_update_v1(&bytes).ok()?;

@@ -59,20 +59,18 @@ pub(super) fn backup_file_name(name: &str) -> String {
 }
 
 impl DesktopShellView {
-    /// Merge the open editors into the store and export the active workspace.
+    /// Merge the open editors into the store and copy what the memory holds of the active
+    /// workspace. The returned step reads the rest from the store. Run it on a background thread.
     pub(super) fn export_active_workspace(
         &mut self,
         kind: BackupKind,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<WorkspaceBackup> {
-        match kind {
-            BackupKind::Full => self.export_active_workspace_backup(cx),
-            BackupKind::Quick => {
-                self.sync_editors(cx);
-                let now_ms = self.state().logical_clock_ms;
-                self.state_mut().store.export_quick_workspace_backup(now_ms)
-            }
-        }
+    ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<WorkspaceBackup> + Send + use<>> {
+        let mut export = self.start_active_workspace_export(cx)?;
+        let blobs =
+            (kind == BackupKind::Full).then(|| self.start_active_workspace_files(&mut export));
+        let now_ms = self.state().logical_clock_ms;
+        Ok(move || export.into_backup(blobs.as_ref(), now_ms))
     }
 }
 
@@ -237,9 +235,13 @@ impl SettingsModal {
                                 })
                             });
                             match produced {
-                                Ok(Ok(Ok(Some(backup)))) => Some(
+                                Ok(Ok(Ok(Some(export)))) => Some(
                                     executor
-                                        .spawn(async move { save_backup(locale, &path, &backup) })
+                                        .spawn(async move {
+                                            let backup =
+                                                export().map_err(|error| format!("{error:#}"))?;
+                                            save_backup(locale, &path, &backup)
+                                        })
                                         .await,
                                 ),
                                 Ok(Ok(Err(err))) => Some(Err(err.to_string())),

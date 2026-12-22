@@ -3,22 +3,29 @@
 //! placement live in `organize`.
 
 mod custom_properties;
+mod open_docs;
+#[cfg(all(test, feature = "cloud-sync"))]
+mod open_docs_tests;
 mod organize;
 mod persist;
 mod remote_apply;
 mod updated_date;
 
+pub(crate) use open_docs::OpenDocTracker;
+pub use open_docs::{DEFAULT_MAX_OPEN_DOCS, DocInstanceGen, EvictedOpenDocs};
 pub(crate) use updated_date::EditWindow;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use persist::RowProof;
 pub(crate) use persist::RowStamp;
+#[cfg(feature = "cloud-sync")]
+pub(crate) use remote_apply::page_apply_error;
 
 #[cfg(feature = "cloud-sync")]
 use affine_store::{LocalSeq, PeerSyncState};
 use affine_store::{PushIntent, workspace_db::PendingDocUpdate};
 use blocksuite_editor::EditorDocId;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
 use blocksuite_playground_doc::session::PageDocSession;
 use blocksuite_playground_doc::{
     crdt_v1::{crdt_update_waits_beyond_sv_v1, merge_crdt_updates_v1},
@@ -190,6 +197,7 @@ impl WorkspaceSession {
             self.directory
                 .upsert_doc_snapshot(&EditorDocId::new(doc_id), snap, page_rev);
         }
+        self.touch_open_doc(doc_id);
         Ok(true)
     }
 
@@ -323,6 +331,7 @@ impl WorkspaceSession {
         };
         self.edit_windows.remove(doc_id);
         self.open_docs.remove(doc_id);
+        self.open_marks.forget_doc(doc_id);
         self.unopened_unpushed_docs.remove(doc_id);
         self.disk_baseline_doc_ids.remove(doc_id);
         self.unhydrated_pending_deltas.remove(doc_id);
@@ -414,8 +423,9 @@ impl WorkspaceSession {
         self.doc_sync.seed_unpushed_docs(doc_ids);
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn seed_unpushed_subdoc_baseline(&mut self, doc_id: String, page: PageDocSession) {
+    /// Keep a page with unacknowledged local changes in memory for its push, without opening it.
+    #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
+    pub fn register_unopened_unpushed_doc(&mut self, doc_id: String, page: PageDocSession) {
         if !self.doc_sync.is_permanently_deleted(&doc_id) && !self.open_docs.contains_key(&doc_id) {
             self.unopened_unpushed_docs.insert(doc_id, page);
         }
@@ -440,9 +450,21 @@ impl WorkspaceSession {
             .collect()
     }
 
-    /// Drop unopened subdocs whose local changes the server holds and SQLite records as pushed.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn release_settled_unopened_docs(&mut self) {
+    /// Drop unopened subdocs whose local changes the server holds and the store records as pushed.
+    #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
+    pub fn release_settled_unopened_docs(&mut self) {
+        // The flush of a SQLite store takes the documents that the server holds. A Web replica
+        // has no such flush, and its store records each receipt before this call.
+        #[cfg(feature = "cloud-sync")]
+        if self.web_replica {
+            let unsaved = self
+                .doc_sync
+                .drain_server_held_docs()
+                .into_iter()
+                .filter(|id| self.awaits_store(id))
+                .collect();
+            self.doc_sync.restore_server_held_docs(unsaved);
+        }
         let doc_sync = &self.doc_sync;
         #[cfg(feature = "cloud-sync")]
         let mut released = Vec::new();
@@ -454,12 +476,15 @@ impl WorkspaceSession {
             }
             !settled
         });
+        self.open_marks.note_release();
         #[cfg(feature = "cloud-sync")]
         self.requeue_catalog_docs_after_release(released);
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn take_unopened_unpushed_doc(&mut self, doc_id: &str) -> Option<PageDocSession> {
+    /// Take a page that is in memory only for its push.
+    #[cfg(any(feature = "cloud-sync", not(target_family = "wasm")))]
+    pub fn take_unopened_unpushed_doc(&mut self, doc_id: &str) -> Option<PageDocSession> {
+        self.open_marks.note_release();
         self.unopened_unpushed_docs.remove(doc_id)
     }
 
@@ -746,7 +771,7 @@ mod local_merge_tests {
             } else {
                 let mut page = PageDocSession::new("unopened", 3).unwrap();
                 page.apply_remote_update_v1(&base).unwrap();
-                session.seed_unpushed_subdoc_baseline("unopened".to_owned(), page);
+                session.register_unopened_unpushed_doc("unopened".to_owned(), page);
                 "unopened".to_owned()
             };
             let mut editor = PageDocSession::new(&id, 2).unwrap();

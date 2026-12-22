@@ -9,142 +9,24 @@ use std::{
 use affine_client::{
     InsertedMediaBlock, PickedMediaInput, PickedMediaKind, Scope, prepare_ingested_blob,
 };
-use blocksuite_playground_doc::{
-    read::{BlockContent, PageSnapshot},
-    schema::{BlockSpec, ParagraphType},
-    session::WorkspaceSession as DocWorkspaceSession,
-};
 use playground::{
     FormFactor, PlaygroundMode, PlaygroundOptions, PlaygroundTheme, PlaygroundView,
-    block_flow::EditorTypography, room_client::DocState,
+    block_flow::EditorTypography,
 };
 use ui::{Context, Entity, Window, prelude::*};
 use ui_tokens::ThemeMode;
 
 use super::media_ingest::PreparedMedia;
+use super::page_content::{page_session, state_vector, sync_playground_edits_back, toc_entries};
 use super::page_directory::{
     MobileDirShared, MobileShellDocDirectory, ScopedCreatedDoc, drain_editor_events,
     sync_directory_snapshot,
 };
 use crate::{
-    doc_summary::doc_summary_from_snapshot,
     editor_awareness::PageAwareness,
-    state::{
-        DocMode, MobileAppState, MobileDocBlock, MobileDocRecord, MobileSheet, TocEntry,
-        WorkspaceData,
-    },
-    workspace_bridge::snapshot_blocks,
+    shell_actions::try_workspace_bridge,
+    state::{DocMode, MobileAppState, MobileSheet},
 };
-
-/// Populate `DocState` from `doc` inside a real `PageDocSession` with a clean undo stack.
-pub(super) fn load_doc_into_playground_state(
-    doc_state: &mut DocState,
-    ws_id: &str,
-    doc: &MobileDocRecord,
-    crdt_update: Option<&[u8]>,
-) {
-    let client_id = doc_state.awareness.local_client_id();
-    let Ok(mut ws) = DocWorkspaceSession::new(ws_id, client_id) else {
-        return;
-    };
-    let now_i64 = doc.updated_at_ms.max(1);
-    let now_ms = now_i64 as u64;
-    let _ = ws.create_page(&doc.id, &doc.title, now_i64);
-    if let Ok(page) = ws.ensure_page(&doc.id) {
-        if let Some(update) = crdt_update
-            && !update.is_empty()
-        {
-            let _ = page.apply_remote_update_v1(update);
-            if page.inner().client_required() {
-                let Ok(next_id) = blocksuite_playground_doc::try_random_client_id() else {
-                    return;
-                };
-                page.inner_mut().set_client(next_id);
-            }
-        } else {
-            let _ = page.add_block(
-                "page-root",
-                BlockSpec::Page {
-                    title: doc.title.clone(),
-                },
-                None,
-                None,
-                now_ms,
-            );
-            let _ = page.add_block(
-                "note-root",
-                BlockSpec::Note { xywh: None },
-                Some("page-root"),
-                None,
-                now_ms,
-            );
-            let mut add = |id: &str, spec| {
-                let _ = page.add_block(id, spec, Some("note-root"), None, now_ms);
-            };
-            if doc.blocks.is_empty() {
-                add(
-                    "body-p-0",
-                    BlockSpec::Paragraph {
-                        paragraph_type: ParagraphType::Text,
-                        text: doc.body_preview.clone(),
-                    },
-                );
-            } else {
-                for block in &doc.blocks {
-                    match block {
-                        MobileDocBlock::Paragraph { id, text } => add(
-                            id,
-                            BlockSpec::Paragraph {
-                                paragraph_type: ParagraphType::Text,
-                                text: text.clone(),
-                            },
-                        ),
-                        MobileDocBlock::Image {
-                            id,
-                            blob_key,
-                            caption,
-                            width,
-                            height,
-                            byte_size,
-                            ..
-                        } => add(
-                            id,
-                            BlockSpec::SizedImage {
-                                source_id: blob_key.clone(),
-                                caption: caption.clone(),
-                                width: f64::from(*width),
-                                height: f64::from(*height),
-                                xywh: None,
-                                size: i64::try_from(*byte_size).unwrap_or(i64::MAX),
-                            },
-                        ),
-                        MobileDocBlock::Attachment {
-                            id,
-                            blob_key,
-                            name,
-                            mime_type,
-                            byte_size,
-                            ..
-                        } => add(
-                            id,
-                            BlockSpec::Attachment {
-                                name: name.clone(),
-                                size: *byte_size as i64,
-                                mime_type: mime_type.clone(),
-                                source_id: blob_key.clone(),
-                                caption: String::new(),
-                                embed: false,
-                            },
-                        ),
-                    }
-                }
-            }
-        }
-        let history = page.undo_stack_id();
-        let _ = page.inner_mut().clear_stack_history(history, true, true);
-    }
-    doc_state.workspace = ws;
-}
 
 /// Write gates of the embedded editor: `page` gates Page text and Database edits, `edgeless`
 /// gates Edgeless authoring.
@@ -204,127 +86,6 @@ pub(super) fn create_mobile_playground(
     })
 }
 
-/// Reflect edits made inside `PlaygroundView` back into `MobileAppState`:
-/// persists the authoritative Yjs V1 CRDT update bytes in `WorkspaceData::doc_crdt_updates`,
-/// and updates `MobileDocRecord` title/preview/blocks purely as derived read-only projections.
-/// Returns the CRDT cache revision that now matches the editor. A workspace that a cloud switch
-/// fences keeps its bytes.
-pub(super) fn sync_playground_edits_back(
-    state: &mut MobileAppState,
-    doc_id: &str,
-    pv: &PlaygroundView,
-) -> Option<u64> {
-    if state.page_readonly(doc_id) {
-        return state.active_workspace().doc_crdt_revision(doc_id);
-    }
-    let crdt_rev = pv
-        .document()
-        .workspace
-        .page(doc_id)
-        .and_then(|page| page.encode_update_v1().ok())
-        .filter(|update_v1| !update_v1.is_empty())
-        .map(|update_v1| {
-            state
-                .active_workspace_mut()
-                .set_doc_crdt_update(doc_id, update_v1)
-        });
-    let snap = pv.page_snapshot()?;
-    let ws = state.active_workspace_mut();
-    sync_document_projection(ws, doc_id, snap);
-    crdt_rev.or_else(|| ws.doc_crdt_revision(doc_id))
-}
-
-fn sync_document_projection(ws: &mut WorkspaceData, doc_id: &str, snap: &PageSnapshot) {
-    if ws.doc(doc_id).is_none() {
-        return;
-    }
-    // The editor shows the page, so its summary wins over a stored one.
-    ws.previews.mark_live(doc_id);
-    let Some(doc) = ws.doc(doc_id) else {
-        return;
-    };
-    let title = snap.title();
-    let preview = doc_summary_from_snapshot(snap);
-    let mut blocks = snapshot_blocks(snap, &|_| None).peekable();
-    let unchanged = doc
-        .blocks
-        .iter()
-        .take_while(|old| blocks.next_if(|block| block.matches(old)).is_some())
-        .count();
-    if unchanged == doc.blocks.len()
-        && blocks.peek().is_none()
-        && doc.title == title
-        && doc.body_preview == preview
-    {
-        return;
-    }
-
-    if let Some(doc) = ws.doc_mut(doc_id) {
-        let mut len = unchanged;
-        for block in blocks {
-            if let Some(old) = doc.blocks.get_mut(len) {
-                if !block.matches(old) {
-                    *old = block.into_block();
-                }
-            } else {
-                doc.blocks.push(block.into_block());
-            }
-            len += 1;
-        }
-        if len < doc.blocks.len() {
-            doc.blocks.truncate(len);
-            if len <= doc.blocks.capacity() / 4 {
-                doc.blocks.shrink_to_fit();
-            }
-        }
-        if doc.title != title {
-            doc.title = title.to_owned();
-        }
-        if doc.body_preview != preview {
-            doc.body_preview.clone_from(&preview);
-        }
-    }
-}
-
-/// Outline of the editor's page as `0.27.5` `MobileOutlineMenu` lists it: nothing in Edgeless
-/// mode or without headings, else the title (when not empty) and every H1–H6 heading.
-fn toc_entries(pv: &PlaygroundView) -> Vec<TocEntry> {
-    if pv.mode() != PlaygroundMode::Page {
-        return Vec::new();
-    }
-    let Some(snapshot) = pv.page_snapshot() else {
-        return Vec::new();
-    };
-    let headings = playground::extract_toc_headings(snapshot);
-    if headings.is_empty() {
-        return Vec::new();
-    }
-    let active = pv.active_outline_heading();
-    let title = snapshot
-        .root
-        .as_ref()
-        .and_then(|root| match &root.content {
-            BlockContent::Page { title } => Some(title.plain.clone()),
-            _ => None,
-        })
-        .filter(|title| !title.is_empty());
-    let title_entry = title.map(|text| TocEntry {
-        heading: None,
-        level: 0,
-        text,
-        active: active.is_none(),
-    });
-    title_entry
-        .into_iter()
-        .chain(headings.into_iter().map(|h| TocEntry {
-            active: active == Some(h.block_id.as_str()),
-            heading: Some(h.block_id),
-            level: h.level,
-            text: h.text,
-        }))
-        .collect()
-}
-
 struct DirectorySnapshot {
     workspace_id: String,
     docs_rev: u64,
@@ -341,6 +102,10 @@ pub(crate) struct EmbeddedPageEditor {
     pub(crate) dir: Rc<RefCell<MobileDirShared>>,
     pub(super) mentions: super::mentions::MobileMentions,
     loaded_doc: Option<(Scope, String)>,
+    /// The page of the route has no content to show, so the editor of the page before it hides.
+    waiting: bool,
+    /// The last content without a page root, so frames do not decode it again.
+    rejected: Option<(Scope, String, u64)>,
     /// CRDT cache revision of the loaded document that the editor content already contains.
     synced_crdt_rev: Option<u64>,
     dir_snapshot: Option<DirectorySnapshot>,
@@ -387,7 +152,7 @@ impl super::MobileShellView {
 
 impl EmbeddedPageEditor {
     pub(super) fn entity(&self) -> Option<&Entity<PlaygroundView>> {
-        self.entity.as_ref()
+        self.entity.as_ref().filter(|_| !self.waiting)
     }
 
     /// Use `selection_ui` from the next sync on. The options of an editor are fixed when it is
@@ -417,6 +182,51 @@ impl EmbeddedPageEditor {
         drain_editor_events(state, &self.dir, now_ms)
     }
 
+    /// Keep the edits of the loaded page that no sync took yet, before the editor shows another
+    /// page or takes newer content of the same one.
+    fn capture_local_edits(
+        &mut self,
+        state: &mut MobileAppState,
+        doc_id: &str,
+        cx: &mut Context<super::MobileShellView>,
+    ) {
+        let (Some((scope, loaded)), Some(entity)) = (&self.loaded_doc, self.entity.clone()) else {
+            return;
+        };
+        let ws = state.active_workspace();
+        if entity.read(cx).doc_rev() == self.last_doc_rev
+            || self.synced_crdt_rev.is_none()
+            || scope != &ws.scope
+            || ws.doc(loaded).is_none()
+            || state.page_readonly(loaded)
+        {
+            return;
+        }
+        let cached = ws.doc_crdt_revision(loaded);
+        let newer = cached.is_some() && cached != self.synced_crdt_rev;
+        if loaded == doc_id && !newer {
+            return;
+        }
+        let loaded = loaded.clone();
+        self.syncing.set(true);
+        if newer && let Some(update) = ws.doc_crdt_updates().get(&loaded) {
+            entity.update(cx, |pv, cx| {
+                pv.edit_document(cx, |doc| {
+                    if let Ok(page) = doc.workspace.ensure_page(&loaded) {
+                        let _ = page.apply_remote_update_v1(update);
+                    }
+                });
+            });
+        }
+        let pv = entity.read(cx);
+        self.synced_crdt_rev = sync_playground_edits_back(state, &loaded, pv);
+        self.last_seen_view_sv = state_vector(pv, &loaded);
+        self.last_doc_rev = pv.doc_rev();
+        self.syncing.set(false);
+    }
+
+    /// Show page `doc_id` in the editor. A page of a store shows only its stored content:
+    /// without a content that has a page root there is no editor.
     pub(super) fn sync(
         &mut self,
         state: &mut MobileAppState,
@@ -426,7 +236,20 @@ impl EmbeddedPageEditor {
         cx: &mut Context<super::MobileShellView>,
     ) -> Option<Entity<PlaygroundView>> {
         let resolved_theme = state.resolved_theme();
+        self.capture_local_edits(state, doc_id, cx);
+        self.waiting = true;
         state.doc_by_id(doc_id)?;
+        let ws = state.active_workspace();
+        let crdt_rev = ws.doc_crdt_revision(doc_id);
+        let is_loaded = (self.loaded_doc.as_ref())
+            .is_some_and(|(scope, id)| scope == &ws.scope && id == doc_id);
+        if !is_loaded && ws.store_backed && crdt_rev.is_none()
+            || self.rejected.as_ref().is_some_and(|(scope, id, rev)| {
+                scope == &ws.scope && id == doc_id && Some(*rev) == crdt_rev
+            })
+        {
+            return None;
+        }
         let page = state.page_readonly(doc_id);
         let gates = EditorGates {
             page,
@@ -561,8 +384,12 @@ impl EmbeddedPageEditor {
                     let crdt_rev = sync_playground_edits_back(&mut shell.state, &active_doc_id, pv);
                     let ui_now_ms = shell.now_ms(cx);
                     let now_ms = shell.doc_edit_time_ms(ui_now_ms);
-                    if let Some(shared) = &shell.workspace_bridge {
-                        let mut bridge = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    // While a tick holds the session, or before it holds the page, the shell cache
+                    // keeps the edit for the next tick.
+                    if let Some(shared) = &shell.workspace_bridge
+                        && let Ok(mut bridge) = try_workspace_bridge(shared)
+                        && bridge.session().is_doc_loaded(&active_doc_id)
+                    {
                         let _ = if let Some(diff) = maybe_diff.as_deref() {
                             bridge.merge_local_doc_diff(&active_doc_id, diff, now_ms)
                         } else {
@@ -607,6 +434,20 @@ impl EmbeddedPageEditor {
             );
         }
         let ws = state.active_workspace();
+        let session = if switched_doc {
+            let doc = ws.doc(doc_id)?;
+            let update = ws.doc_crdt_updates().get(doc_id).map(Vec::as_slice);
+            let client_id = entity.read(cx).document().awareness.local_client_id();
+            let session = page_session(client_id, &ws.scope.workspace_id, doc, update);
+            if session.is_none() {
+                self.rejected = crdt_rev.map(|rev| (ws.scope.clone(), doc_id.to_owned(), rev));
+                return None;
+            }
+            session
+        } else {
+            None
+        };
+        self.waiting = false;
         let directory_only = display_changed && entity.read(cx).doc_rev() == self.last_doc_rev;
 
         self.syncing.set(true);
@@ -633,14 +474,9 @@ impl EmbeddedPageEditor {
                 self.applied_gates = Some(gates);
             }
             let crdt_update = ws.doc_crdt_updates().get(doc_id).map(Vec::as_slice);
-            if switched_doc && let Some(doc) = ws.doc(doc_id) {
+            if let Some(session) = session {
                 pv.edit_document(cx, |doc_state| {
-                    load_doc_into_playground_state(
-                        doc_state,
-                        &ws.scope.workspace_id,
-                        doc,
-                        crdt_update,
-                    );
+                    doc_state.workspace = session;
                     crate::MobileWorkspaceBridge::sync_doc_local_blobs(doc_state, doc_id, ws);
                 });
                 pv.set_active_page_id(doc_id, cx);
@@ -782,14 +618,6 @@ impl EmbeddedPageEditor {
         cx.notify();
         Some(inserted)
     }
-}
-
-fn state_vector(pv: &PlaygroundView, doc_id: &str) -> Vec<u8> {
-    pv.document()
-        .workspace
-        .page(doc_id)
-        .and_then(|p| p.encode_state_vector_v1().ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1200,7 +1028,9 @@ mod tests {
                             let layout = editor.flow_layout().unwrap();
                             [
                                 FlowKind::Title,
-                                FlowKind::Paragraph(super::ParagraphType::Text),
+                                FlowKind::Paragraph(
+                                    blocksuite_playground_doc::schema::ParagraphType::Text,
+                                ),
                             ]
                             .map(|kind| {
                                 layout
@@ -1603,315 +1433,6 @@ mod tests {
                 })
             })
             .expect("opened reference");
-        }
-    }
-}
-
-#[cfg(test)]
-mod projection_tests {
-    use affine_client::{BlobUploadState, IngestedBlobRecord};
-    use blocksuite_playground_doc::{
-        read::{BlockNode, NoteDisplayMode, RichText},
-        schema::ListType,
-    };
-
-    use super::*;
-    use crate::{Locale, seed_showcase_state, workspace_bridge::blocks_from_snapshot};
-
-    const ID: &str = "doc-arch";
-
-    fn node(id: &str, content: BlockContent) -> BlockNode {
-        BlockNode {
-            id: id.to_owned(),
-            flavour: String::new(),
-            version: None,
-            content,
-            props: Default::default(),
-            children: Vec::new(),
-        }
-    }
-
-    fn paragraph(id: &str, text: &str) -> BlockNode {
-        node(
-            id,
-            BlockContent::Paragraph {
-                kind: ParagraphType::Text,
-                text: rich(text),
-                collapsed: false,
-                text_align: None,
-            },
-        )
-    }
-
-    fn rich(text: &str) -> RichText {
-        RichText {
-            plain: text.to_owned(),
-            ..Default::default()
-        }
-    }
-
-    fn fixture() -> PageSnapshot {
-        let mut root = node(
-            "page",
-            BlockContent::Page {
-                title: rich("Title"),
-            },
-        );
-        let mut note = node(
-            "note",
-            BlockContent::Note {
-                hidden: false,
-                xywh: String::new(),
-                background: serde_json::Value::Null,
-                display_mode: NoteDisplayMode::Both,
-            },
-        );
-        let mut list = node(
-            "list",
-            BlockContent::List {
-                kind: ListType::Bulleted,
-                checked: false,
-                collapsed: false,
-                text: rich("  List text  "),
-                order: None,
-                numbered_index: None,
-                text_align: None,
-            },
-        );
-        list.children.push(paragraph("nested", "Nested text"));
-        note.children = vec![
-            paragraph("first", "  First text  "),
-            list,
-            node(
-                "image",
-                BlockContent::Image {
-                    source_id: "image-blob".into(),
-                    width: Some(80.0),
-                    height: None,
-                    caption: "Caption".into(),
-                    text_align: None,
-                },
-            ),
-            node(
-                "attachment",
-                BlockContent::Attachment {
-                    name: "File".into(),
-                    size: 42,
-                    mime_type: "text/plain".into(),
-                    source_id: "file-blob".into(),
-                    caption: String::new(),
-                    embed: false,
-                },
-            ),
-            paragraph("last", "Last text"),
-        ];
-        root.children.push(note);
-        PageSnapshot {
-            doc_id: ID.to_owned(),
-            root: Some(root),
-            detached: vec![paragraph("detached", "Detached text")],
-            surface_ref_registration: Arc::default(),
-            lookup: Default::default(),
-        }
-    }
-
-    #[test]
-    fn image_projection_uses_blob_metadata_or_local_defaults() {
-        let snapshot = fixture();
-        let lookup = |key: &str| {
-            (key == "image-blob").then(|| IngestedBlobRecord {
-                key: key.into(),
-                filename: "example.webp".into(),
-                mime_type: "image/webp".into(),
-                byte_size: 321,
-                dimensions: Some((120, 100)),
-                kind: PickedMediaKind::Image,
-                upload_state: BlobUploadState::Uploaded,
-                created_at_ms: 0,
-            })
-        };
-        let mut state = seed_showcase_state(Locale::En, ThemeMode::Light, "2026-11-28");
-        let ws = state.active_workspace_mut();
-        sync_document_projection(ws, ID, &snapshot);
-        let with_metadata = blocks_from_snapshot(&snapshot, &lookup);
-
-        for (blocks, mime_type, byte_size, upload_state) in [
-            (
-                with_metadata.as_slice(),
-                "image/webp",
-                321,
-                BlobUploadState::Uploaded,
-            ),
-            (
-                &ws.doc(ID).unwrap().blocks[..],
-                "image/png",
-                0,
-                BlobUploadState::Queued,
-            ),
-        ] {
-            assert_eq!(
-                blocks
-                    .iter()
-                    .find(|block| matches!(block, MobileDocBlock::Image { .. })),
-                Some(&MobileDocBlock::Image {
-                    id: "image".into(),
-                    blob_key: "image-blob".into(),
-                    caption: "Caption".into(),
-                    width: 80,
-                    height: 400,
-                    byte_size,
-                    mime_type: mime_type.into(),
-                    upload_state,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn document_projection_matches_rebuild_and_marks_each_change_once() {
-        use BlockContent::{Attachment, Image, Page, Paragraph};
-
-        let before = fixture();
-        let mut state = seed_showcase_state(Locale::En, ThemeMode::Light, "2026-11-28");
-        let ws = state.active_workspace_mut();
-        sync_document_projection(ws, ID, &before);
-        assert_eq!(
-            ws.doc(ID).unwrap().body_preview,
-            doc_summary_from_snapshot(&before)
-        );
-        let original = ws.clone();
-
-        for case in [
-            "unchanged",
-            "format only",
-            "first edit",
-            "middle edit",
-            "last edit",
-            "first empty",
-            "insert",
-            "delete",
-            "reorder",
-            "append",
-            "image replacement",
-            "attachment replacement",
-            "title only",
-            "stale preview",
-            "no root",
-        ] {
-            let mut ws = original.clone();
-            let mut after = before.clone();
-            let root = after.root.as_mut().unwrap();
-            let blocks = &mut root.children[0].children;
-            match case {
-                "format only" => {
-                    let Paragraph { kind, .. } = &mut blocks[0].content else {
-                        unreachable!()
-                    };
-                    *kind = ParagraphType::H2;
-                }
-                "first edit" => blocks[0] = paragraph("first", "Changed"),
-                "middle edit" => blocks[1].children[0] = paragraph("nested", "Changed"),
-                "last edit" => blocks[4] = paragraph("last", "Changed"),
-                "first empty" => blocks[0] = paragraph("first", " \n "),
-                "insert" => blocks.insert(2, paragraph("new", "New text")),
-                "delete" => {
-                    blocks.remove(2);
-                }
-                "reorder" => blocks.swap(0, 4),
-                "append" => blocks.push(paragraph("new", "New text")),
-                "image replacement" => {
-                    let Image { height, .. } = &mut blocks[2].content else {
-                        unreachable!()
-                    };
-                    *height = Some(100.0);
-                }
-                "attachment replacement" => {
-                    let Attachment { size, .. } = &mut blocks[3].content else {
-                        unreachable!()
-                    };
-                    *size += 1;
-                }
-                "title only" => {
-                    root.content = Page {
-                        title: rich("New title"),
-                    }
-                }
-                "stale preview" => ws.doc_mut(ID).unwrap().body_preview = "Stale".into(),
-                "no root" => after.root = None,
-                "unchanged" => {}
-                _ => unreachable!(),
-            }
-
-            let expected = blocks_from_snapshot(&after, &|_| None);
-            let preview = doc_summary_from_snapshot(&after);
-            let revision = ws.docs_revision();
-            let bulk = ws.doc_bulk_revision();
-            sync_document_projection(&mut ws, ID, &after);
-            let doc = ws.doc(ID).unwrap();
-            assert_eq!(doc.blocks, expected, "{case}");
-            assert_eq!(doc.body_preview, preview, "{case}");
-            let title = match case {
-                "title only" => "New title",
-                "no root" => "",
-                _ => "Title",
-            };
-            assert_eq!(doc.title, title, "{case}");
-            assert_eq!(
-                doc.updated_at_ms,
-                original.doc(ID).unwrap().updated_at_ms,
-                "{case}"
-            );
-            let count = ws.doc_changes_since(revision, bulk).unwrap().count();
-            assert_eq!(
-                count,
-                usize::from(!matches!(case, "unchanged" | "format only")),
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
-    fn document_projection_reuses_matching_text_and_releases_a_large_removed_tail() {
-        let mut snapshot = fixture();
-        let blocks = &mut snapshot.root.as_mut().unwrap().children[0].children;
-        blocks.extend((0..128).map(|i| paragraph(&format!("p-{i}"), &"Text ".repeat(128))));
-        let mut state = seed_showcase_state(Locale::En, ThemeMode::Light, "2026-11-28");
-        let ws = state.active_workspace_mut();
-        sync_document_projection(ws, ID, &snapshot);
-        let doc = ws.doc(ID).unwrap();
-        let keep = &doc.blocks[1];
-        let MobileDocBlock::Paragraph { id, text } = keep else {
-            unreachable!()
-        };
-        let storage = (id.as_ptr(), text.as_ptr());
-        let capacity = doc.blocks.capacity();
-
-        let blocks = &mut snapshot.root.as_mut().unwrap().children[0].children;
-        blocks.truncate(3);
-        blocks[1].children[0] = paragraph("nested", "Edited text");
-        sync_document_projection(ws, ID, &snapshot);
-        let doc = ws.doc(ID).unwrap();
-        let MobileDocBlock::Paragraph { id, text } = &doc.blocks[1] else {
-            unreachable!()
-        };
-        assert_eq!(storage, (id.as_ptr(), text.as_ptr()));
-        assert_eq!(doc.body_preview, doc_summary_from_snapshot(&snapshot));
-        assert_eq!(doc.blocks.len(), 4);
-        assert!(doc.blocks.capacity() < capacity);
-    }
-
-    impl crate::views::MobileShellView {
-        pub(crate) fn editor_dir_adapter(
-            &self,
-        ) -> crate::views::page_directory::MobileShellDocDirectory {
-            crate::views::page_directory::MobileShellDocDirectory::new(self.page_editor.dir.clone())
-        }
-
-        pub(crate) fn drain_editor_events_for_test(
-            &mut self,
-            now_ms: f64,
-        ) -> Vec<crate::views::page_directory::ScopedCreatedDoc> {
-            self.page_editor.drain_events(&mut self.state, now_ms)
         }
     }
 }
