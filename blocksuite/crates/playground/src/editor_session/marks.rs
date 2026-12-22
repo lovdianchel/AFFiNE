@@ -4,7 +4,7 @@
 use blocksuite_playground_doc::{
     DocError, DocResult,
     read::{BlockContent, BlockNode},
-    session::split_delta,
+    session::{FormatWrite, split_delta},
 };
 use y_octo::{Any, TextAttributes, TextDeltaOp};
 
@@ -15,6 +15,12 @@ fn carries_mark(delta: &[TextDeltaOp], key: &str) -> bool {
     delta.iter().all(|op| {
         matches!(op, TextDeltaOp::Insert { format: Some(f), .. } if f.get(key) == Some(&Any::True))
     })
+}
+
+/// The block of `formats` when they all write to one block.
+pub(crate) fn single_format_block<'a>(formats: &[FormatWrite<'a>]) -> Option<&'a str> {
+    let ((id, ..), rest) = formats.split_first()?;
+    rest.iter().all(|(other, ..)| other == id).then_some(*id)
 }
 
 impl PlaygroundView {
@@ -88,31 +94,22 @@ impl PlaygroundView {
             } else {
                 "prop:text"
             };
-            ranges.push((id, prop, from, to - from));
+            ranges.push((id.as_str(), prop, from, to - from));
         }
         let snap = sel.snapshot(page)?;
+        let value = if marked { Any::Null } else { Any::True };
+        let attrs = TextAttributes::from([(key.to_owned(), value)]);
+        let formats: Vec<FormatWrite<'_>> = ranges
+            .into_iter()
+            .map(|(id, prop, from, len)| (id, prop, from, len, attrs.clone()))
+            .collect();
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            for (id, prop, from, n) in ranges {
-                page.format_text(
-                    id,
-                    prop,
-                    from,
-                    n,
-                    TextAttributes::from([(
-                        key.to_owned(),
-                        if marked { Any::Null } else { Any::True },
-                    )]),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
+        let commit = page.format_text_and_props(&[], &formats, now)?;
         if commit.is_some() {
             page.set_undo_selection_snapshot(snap)?;
         }
         self.editor.last_typing = None;
-        self.did_edit(commit, (a == b).then_some(&start.block_id), w, cx);
+        self.did_edit(commit, single_format_block(&formats), w, cx);
         Ok(())
     }
 
@@ -164,20 +161,20 @@ impl PlaygroundView {
             return Ok(());
         }
         let value = if marked { Any::Null } else { Any::True };
+        let attrs = TextAttributes::from([(key.to_owned(), value)]);
+        let formats: Vec<FormatWrite<'_>> = ranges
+            .into_iter()
+            .map(|(id, len)| (id, "prop:text", 0, len, attrs.clone()))
+            .collect();
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            for &(id, len) in &ranges {
-                let attrs = TextAttributes::from([(key.to_owned(), value.clone())]);
-                page.format_text(id, "prop:text", 0, len, attrs, now)?;
-            }
-            Ok(())
-        })?;
+        let commit = page.format_text_and_props(&[], &formats, now)?;
         page.stop_capturing()?;
+        let dirty = single_format_block(&formats).map(str::to_owned);
         drop(snapshot);
         self.editor.last_typing = None;
-        self.did_edit(commit, None, w, cx);
+        self.did_edit(commit, dirty.as_deref(), w, cx);
         Ok(())
     }
 }

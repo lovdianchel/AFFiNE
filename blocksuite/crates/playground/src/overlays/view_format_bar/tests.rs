@@ -52,7 +52,7 @@ fn slice_utf16_matches_encode_utf16_across_bmp_surrogates_and_bounds() {
     }
 }
 
-fn with_view(
+pub(super) fn with_view(
     direction: Direction,
     f: impl FnOnce(&ui::ApplicationHandle, &WindowHandle<PlaygroundView>, &ui::HeadlessWindow),
 ) {

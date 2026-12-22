@@ -618,17 +618,12 @@ impl PlaygroundView {
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            for id in &ids {
-                page.set_block_prop(
-                    id,
-                    "prop:textAlign",
-                    SessionValue::Any(Any::String(align.as_str().to_string())),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
+        let value = SessionValue::Any(Any::String(align.as_str().to_string()));
+        let props: Vec<_> = ids
+            .iter()
+            .map(|id| (id.as_str(), "prop:textAlign", value.clone()))
+            .collect();
+        let commit = page.format_text_and_props(&props, &[], now)?;
         if commit.is_some()
             && let Some(before) = before
         {
@@ -636,6 +631,7 @@ impl PlaygroundView {
         }
         page.stop_capturing()?;
         self.editor.last_typing = None;
+        // Children can inherit the alignment, so the whole page needs a new layout.
         self.did_edit(commit, None, window, cx);
         Ok(())
     }

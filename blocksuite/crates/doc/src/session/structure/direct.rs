@@ -141,7 +141,7 @@ impl PageDocSession {
         Ok(false)
     }
 
-    pub(super) fn run_direct_undo_step(
+    pub(in crate::session) fn run_direct_undo_step(
         &mut self,
         now_ms: u64,
         topology_hint: Option<DirectTopologyHint>,

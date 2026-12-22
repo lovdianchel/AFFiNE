@@ -17,6 +17,7 @@ mod topology;
 mod v1_order;
 mod workspace;
 
+pub use blocks::{FormatWrite, PropWrite};
 pub use mention_anchor::MentionAnchor;
 pub use replacement::{
     TextReplacementSpans, delta_plain_and_utf16_len, is_inline_object_attrs, is_inline_object_run,

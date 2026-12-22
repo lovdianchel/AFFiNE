@@ -398,37 +398,35 @@ impl PlaygroundView {
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
         let before = selection.snapshot(page)?;
-        let commit = page.structural_edit(now, |page| {
-            if let Some(align) = align {
-                for id in &blocks {
-                    page.set_block_prop(
-                        id,
-                        "prop:textAlign",
-                        SessionValue::Any(Any::String(align.as_str().to_string())),
-                        now,
-                    )?;
-                }
-            }
-            if let Some((url, _)) = &link {
-                for (id, prop_key, from, len) in &ranges {
-                    let value = url.clone().map_or(Any::Null, Any::String);
-                    page.format_text(
-                        id,
-                        prop_key,
-                        *from,
-                        *len,
-                        TextAttributes::from([("link".to_string(), value)]),
-                        now,
-                    )?;
-                }
-            }
-            Ok(())
-        })?;
+        let mut props = Vec::new();
+        if let Some(align) = align {
+            let value = SessionValue::Any(Any::String(align.as_str().to_string()));
+            props.extend(
+                blocks
+                    .iter()
+                    .map(|id| (id.as_str(), "prop:textAlign", value.clone())),
+            );
+        }
+        let mut formats = Vec::new();
+        if let Some((url, _)) = link {
+            let value = url.map_or(Any::Null, Any::String);
+            let attrs = TextAttributes::from([("link".to_string(), value)]);
+            formats.extend(
+                ranges
+                    .iter()
+                    .map(|(id, key, from, len)| (id.as_str(), *key, *from, *len, attrs.clone())),
+            );
+        }
+        let commit = page.format_text_and_props(&props, &formats, now)?;
         if commit.is_some() {
             page.set_undo_selection_snapshot(before)?;
         }
         self.editor.last_typing = None;
-        self.did_edit(commit, None, window, cx);
+        // Children can inherit an alignment, so an alignment needs a new layout of the page.
+        let dirty = (align.is_none())
+            .then(|| crate::editor_session::single_format_block(&formats))
+            .flatten();
+        self.did_edit(commit, dirty, window, cx);
         Ok(())
     }
     /// Record a CRDT relative snapshot for an open inline equation target so remote

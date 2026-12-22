@@ -251,6 +251,8 @@ impl PlaygroundView {
             return Ok(());
         };
         let now = self.now_ms(cx) as u64;
+        let value = value.map_or(Any::Null, |v| Any::String(v.to_owned()));
+        let attrs = TextAttributes::from([(key.to_owned(), value)]);
         let mut ranges = Vec::new();
         for block in layout.blocks[a..=b].iter().filter(|b| b.editable()) {
             let id = &block.block_id;
@@ -272,7 +274,7 @@ impl PlaygroundView {
             } else {
                 "prop:text"
             };
-            ranges.push((id.as_str(), prop, from, to - from));
+            ranges.push((id.as_str(), prop, from, to - from, attrs.clone()));
         }
         if ranges.is_empty() {
             return Ok(());
@@ -280,20 +282,7 @@ impl PlaygroundView {
         let page = self.page_mut()?;
         let snap = sel.snapshot(page)?;
         page.stop_capturing()?;
-        let attr_val = value.map_or(Any::Null, |v| Any::String(v.to_owned()));
-        let commit = page.structural_edit(now, |page| {
-            for (id, prop, from, len) in ranges {
-                page.format_text(
-                    id,
-                    prop,
-                    from,
-                    len,
-                    TextAttributes::from([(key.to_owned(), attr_val.clone())]),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
+        let commit = page.format_text_and_props(&[], &ranges, now)?;
         if commit.is_some() {
             page.set_undo_selection_snapshot(snap)?;
         }

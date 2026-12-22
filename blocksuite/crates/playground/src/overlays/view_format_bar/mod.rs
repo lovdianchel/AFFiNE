@@ -487,6 +487,8 @@ impl PlaygroundView {
 }
 
 #[cfg(test)]
+mod format_write_tests;
+#[cfg(test)]
 mod narrow_creation_tests;
 #[cfg(test)]
 mod offset_pane_tests;

@@ -31,6 +31,7 @@ pub(crate) use caret_blink::CaretFocus;
 pub(crate) use commands::{
     HistoryRejectFault, set_history_reject_fault, take_history_reject_fallback_hits,
 };
+pub(crate) use marks::single_format_block;
 pub use page_edit::{EditRejected, PageEdit};
 pub(crate) use paste_markdown::plain_text_paste_slice;
 pub(crate) use preedit_display::{CachedPreeditSnapshot, ShownPreedit};
