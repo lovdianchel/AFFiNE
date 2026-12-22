@@ -5,6 +5,7 @@ mod direct;
 mod direct_tests;
 mod paste_direct;
 mod reparent;
+mod text_batch;
 mod transaction;
 
 pub use paste_direct::LeafPaste;

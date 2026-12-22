@@ -212,13 +212,9 @@ impl PlaygroundView {
                 .as_ref()
                 .and_then(|sel| sel.snapshot(self.page()?).ok());
             let page = self.page_mut()?;
-            let commit = page.structural_edit(now, |page| {
-                for (id, key, delta) in &edits {
-                    #[cfg(test)]
-                    super::tests::REPLACE_DELTA_CALLS.with(|calls| calls.set(calls.get() + 1));
-                    page.apply_text_delta(id, key, delta, now)?;
-                }
-                Ok(())
+            let commit = page.apply_text_deltas(&edits, now, || {
+                #[cfg(test)]
+                super::tests::REPLACE_DELTA_CALLS.with(|calls| calls.set(calls.get() + 1));
             })?;
             if commit.is_some() {
                 if let Some(before) = before {

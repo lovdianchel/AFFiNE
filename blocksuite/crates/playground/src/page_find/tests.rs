@@ -1282,8 +1282,7 @@ mod replacement_batches {
         let (view_rev, page_rev) = revisions();
         REPLACE_DELTA_CALLS.with(|calls| calls.set(0));
         replace_all_shortcut(&session);
-        // One call on the private validation copy and one on the live document.
-        REPLACE_DELTA_CALLS.with(|calls| assert_eq!(calls.get(), 2));
+        REPLACE_DELTA_CALLS.with(|calls| assert_eq!(calls.get(), 1));
         assert_eq!(revisions(), (view_rev + 1, page_rev + 1));
         assert_eq!(
             session.frame().0.elements["overlay.page_find.replace_status"]
@@ -1317,6 +1316,31 @@ mod replacement_batches {
         assert!(key(&session, "z", undo));
         assert_eq!(current_delta(), source);
         assert_eq!(revisions(), (view_rev + 2, page_rev + 2));
+    }
+
+    #[test]
+    fn page_replace_validates_on_a_copy_after_raw_document_access() {
+        let session = open(1280, 800, PlaygroundOptions::default());
+        let mut doc = fixture(1);
+        let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+        let _ = page.inner_mut();
+        session.view(|view, cx| view.set_document(doc, cx));
+        session.frame();
+        open_replace_shortcut(&session);
+        set_query(&session, "first");
+        set_replacement(&session, "last");
+        session.frame();
+
+        REPLACE_DELTA_CALLS.with(|calls| calls.set(0));
+        replace_all_shortcut(&session);
+        REPLACE_DELTA_CALLS.with(|calls| assert_eq!(calls.get(), 2));
+        session.view(|view, _| {
+            let page = view.page().unwrap();
+            assert_eq!(
+                page.read_editable_text("line-0").unwrap().0.plain,
+                "last marker"
+            );
+        });
     }
 
     #[test]
