@@ -1,5 +1,7 @@
 //! Multi-select alignment, distribution, and automatic layout for Edgeless items (single undo step).
 
+use std::collections::HashSet;
+
 use blocksuite_playground_doc::{
     read::{BlockContent, PageSnapshot, SurfaceConnector, SurfaceElementKind, SurfaceStroke},
     session::PageDocSession,
@@ -13,6 +15,29 @@ use super::{
     AlignOp, CanvasCardScale, DragItemInitial, SpatialItemInfo, SpatialItemKind, WorldRect,
     find_surface_element, gestures::write_item_delta, parse_xywh, rotated_bounds,
 };
+
+/// One frame write: the surface of a canvas element (`None` for a block), its ID, and the frame.
+pub(super) type XywhWrite<'a> = (Option<&'a str>, &'a str, [f64; 4]);
+
+/// Collect the frames for `set_spatial_xywh_batch_undo_step`. Returns `None` when there is no
+/// item, a target repeats, an element has no surface, or a frame is not finite.
+pub(super) fn direct_xywh_writes<'a>(
+    items: impl Iterator<Item = (SpatialItemKind, Option<&'a str>, &'a str, [f64; 4])>,
+) -> Option<Vec<XywhWrite<'a>>> {
+    let mut seen = HashSet::new();
+    let writes = items
+        .map(|(kind, surface_id, id, xywh)| {
+            let surface_id = if kind.is_block() {
+                None
+            } else {
+                Some(surface_id?)
+            };
+            (xywh.iter().all(|v| v.is_finite()) && seen.insert((surface_id, id)))
+                .then_some((surface_id, id, xywh))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!writes.is_empty()).then_some(writes)
+}
 
 const ALIGN_HEIGHT: f32 = 200.0;
 const ALIGN_PADDING: f32 = 20.0;
@@ -260,7 +285,6 @@ impl PlaygroundView {
         let mid_x = (min_x + max_r) * 0.5;
         let mid_y = (min_y + max_b) * 0.5;
 
-        let snapshot = self.snapshot.clone();
         let mut updates = Vec::new();
         match op {
             AlignOp::Left
@@ -306,7 +330,7 @@ impl PlaygroundView {
                 }
             }
             AlignOp::AutoResize => {
-                let Some(snapshot) = &snapshot else {
+                let Some(snapshot) = self.snapshot.as_deref() else {
                     return false;
                 };
                 resize_and_arrange(&items, snapshot, &mut updates);
@@ -347,94 +371,119 @@ impl PlaygroundView {
         }
 
         let now_ms = self.now_ms(cx) as u64;
-        let commit = self.page_mut().ok().and_then(|page| {
-            let updates_clone = updates.clone();
-            page.structural_edit(now_ms, move |page| {
-                for (item, xywh, original) in &updates_clone {
-                    if item.kind.is_block() {
-                        if op == AlignOp::AutoResize
-                            && let Some(snap) = &snapshot
-                            && scales_with_resize(item, snap)
-                            && !matches!(
-                                snap.block(&item.id).and_then(CanvasCardScale::for_block),
-                                Some(CanvasCardScale::Style { .. })
-                            )
-                        {
-                            let scale = SessionValue::Any(Any::from(f64::from(item.scale)));
-                            if item.kind == SpatialItemKind::Note {
-                                page.set_note_edgeless_prop(&item.id, &["scale"], scale, now_ms)?;
-                            } else {
-                                page.set_block_prop(&item.id, "prop:scale", scale, now_ms)?;
-                            }
-                        }
-                        page.set_block_xywh(&item.id, *xywh, now_ms)?;
-                    } else if let Some(sid) = &item.surface_id {
-                        let mut xywh = *xywh;
-                        if op == AlignOp::AutoResize
-                            && let Some(snap) = &snapshot
-                        {
-                            if item.kind == SpatialItemKind::Connector
-                                && let Some(connector) = free_connector(snap, &item.id)
-                            {
-                                let drag = DragItemInitial {
-                                    id: item.id.clone(),
-                                    kind: item.kind,
-                                    surface_id: Some(sid.clone()),
-                                    rect: *original,
-                                    rotate_deg: item.rotate_deg,
-                                    connector_source: Some((None, connector.source.position)),
-                                    connector_target: Some((None, connector.target.position)),
-                                    connector_label_xywh: connector.label_xywh,
-                                };
-                                let dx = xywh[0] - f64::from(original.x);
-                                let dy = xywh[1] - f64::from(original.y);
-                                write_item_delta(page, &drag, (dx, dy), now_ms)?;
-                                if let Some((_, element)) = find_surface_element(snap, &item.id)
-                                    && let Some(stored) = element
-                                        .props
-                                        .get("xywh")
-                                        .and_then(|value| value.as_str())
-                                        .and_then(parse_xywh)
-                                {
-                                    xywh = [
-                                        f64::from(stored.x) + dx,
-                                        f64::from(stored.y) + dy,
-                                        f64::from(stored.w),
-                                        f64::from(stored.h),
-                                    ];
-                                }
-                            } else if matches!(
-                                item.kind,
-                                SpatialItemKind::Brush | SpatialItemKind::Highlighter
-                            ) && let Some(stroke) = stroke_element(snap, &item.id)
-                            {
-                                let points = stroke_points_to_any(
-                                    scale_stroke_points(stroke, (xywh[2], xywh[3])),
-                                    stroke.simulated_pressure,
-                                );
-                                page.set_surface_element_field(
-                                    sid,
-                                    &item.id,
-                                    "points",
-                                    SessionValue::Any(points),
-                                    now_ms,
-                                )?;
-                            }
-                        }
-                        page.set_surface_element_field(
-                            sid,
-                            &item.id,
-                            "xywh",
-                            SessionValue::Any(Any::String(PageDocSession::format_xywh(xywh))),
-                            now_ms,
-                        )?;
-                    }
-                }
-                Ok(())
+        let writes = (op != AlignOp::AutoResize)
+            .then(|| {
+                direct_xywh_writes(updates.iter().map(|(item, xywh, _)| {
+                    (
+                        item.kind,
+                        item.surface_id.as_deref(),
+                        item.id.as_str(),
+                        *xywh,
+                    )
+                }))
             })
-            .ok()
-            .flatten()
-        });
+            .flatten();
+        let commit = if let Some(writes) = writes {
+            self.page_mut().ok().and_then(|page| {
+                page.set_spatial_xywh_batch_undo_step(&writes, now_ms)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            let snapshot = self.snapshot.clone();
+            self.page_mut().ok().and_then(|page| {
+                page.structural_edit(now_ms, |page| {
+                    for (item, xywh, original) in &updates {
+                        if item.kind.is_block() {
+                            if op == AlignOp::AutoResize
+                                && let Some(snap) = &snapshot
+                                && scales_with_resize(item, snap)
+                                && !matches!(
+                                    snap.block(&item.id).and_then(CanvasCardScale::for_block),
+                                    Some(CanvasCardScale::Style { .. })
+                                )
+                            {
+                                let scale = SessionValue::Any(Any::from(f64::from(item.scale)));
+                                if item.kind == SpatialItemKind::Note {
+                                    page.set_note_edgeless_prop(
+                                        &item.id,
+                                        &["scale"],
+                                        scale,
+                                        now_ms,
+                                    )?;
+                                } else {
+                                    page.set_block_prop(&item.id, "prop:scale", scale, now_ms)?;
+                                }
+                            }
+                            page.set_block_xywh(&item.id, *xywh, now_ms)?;
+                        } else if let Some(sid) = &item.surface_id {
+                            let mut xywh = *xywh;
+                            if op == AlignOp::AutoResize
+                                && let Some(snap) = &snapshot
+                            {
+                                if item.kind == SpatialItemKind::Connector
+                                    && let Some(connector) = free_connector(snap, &item.id)
+                                {
+                                    let drag = DragItemInitial {
+                                        id: item.id.clone(),
+                                        kind: item.kind,
+                                        surface_id: Some(sid.clone()),
+                                        rect: *original,
+                                        rotate_deg: item.rotate_deg,
+                                        connector_source: Some((None, connector.source.position)),
+                                        connector_target: Some((None, connector.target.position)),
+                                        connector_label_xywh: connector.label_xywh,
+                                    };
+                                    let dx = xywh[0] - f64::from(original.x);
+                                    let dy = xywh[1] - f64::from(original.y);
+                                    write_item_delta(page, &drag, (dx, dy), now_ms)?;
+                                    if let Some((_, element)) = find_surface_element(snap, &item.id)
+                                        && let Some(stored) = element
+                                            .props
+                                            .get("xywh")
+                                            .and_then(|value| value.as_str())
+                                            .and_then(parse_xywh)
+                                    {
+                                        xywh = [
+                                            f64::from(stored.x) + dx,
+                                            f64::from(stored.y) + dy,
+                                            f64::from(stored.w),
+                                            f64::from(stored.h),
+                                        ];
+                                    }
+                                } else if matches!(
+                                    item.kind,
+                                    SpatialItemKind::Brush | SpatialItemKind::Highlighter
+                                ) && let Some(stroke) = stroke_element(snap, &item.id)
+                                {
+                                    let points = stroke_points_to_any(
+                                        scale_stroke_points(stroke, (xywh[2], xywh[3])),
+                                        stroke.simulated_pressure,
+                                    );
+                                    page.set_surface_element_field(
+                                        sid,
+                                        &item.id,
+                                        "points",
+                                        SessionValue::Any(points),
+                                        now_ms,
+                                    )?;
+                                }
+                            }
+                            page.set_surface_element_field(
+                                sid,
+                                &item.id,
+                                "xywh",
+                                SessionValue::Any(Any::String(PageDocSession::format_xywh(xywh))),
+                                now_ms,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+                .ok()
+                .flatten()
+            })
+        };
         if let Some(commit) = commit {
             // Keep `painted_items` rects in sync so chained align/distribute calls in the
             // same tick read fresh coordinates before the next paint pass.
@@ -463,5 +512,193 @@ impl PlaygroundView {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edgeless::edgeless_toolbar_tests::start_edgeless_toolbar_view;
+
+    #[test]
+    fn direct_xywh_writes_accepts_only_distinct_finite_targets() {
+        use SpatialItemKind::{Note, Shape};
+        let xywh = [1.0, 2.0, 3.0, 4.0];
+        for (items, expected) in [
+            (vec![], None),
+            (
+                vec![
+                    (Note, Some("surf"), "a", xywh),
+                    (Shape, Some("surf"), "a", xywh),
+                ],
+                Some(vec![(None, "a", xywh), (Some("surf"), "a", xywh)]),
+            ),
+            (
+                vec![
+                    (Shape, Some("surf"), "a", xywh),
+                    (Shape, Some("surf"), "a", xywh),
+                ],
+                None,
+            ),
+            (vec![(Shape, None, "a", xywh)], None),
+            (vec![(Note, None, "a", [1.0, f64::NAN, 3.0, 4.0])], None),
+            (
+                vec![(Note, None, "a", [1.0, 2.0, f64::INFINITY, 4.0])],
+                None,
+            ),
+        ] {
+            assert_eq!(direct_xywh_writes(items.into_iter()), expected);
+        }
+    }
+
+    #[test]
+    fn align_and_distribute_write_directly_and_match_the_structural_edit() {
+        use AlignOp::{AutoResize, Bottom, CenterV, DistributeH, Left};
+
+        type Frames = [(&'static str, [f64; 4]); 4];
+        let (_, app, win, headless) = start_edgeless_toolbar_view();
+        let (guid, base, base_state) = app
+            .update(|cx| {
+                win.update(cx, |view, _, _| {
+                    let page = view.page().unwrap();
+                    (
+                        page.guid().to_owned(),
+                        page.encode_update_v1().unwrap(),
+                        page.encode_state_vector_v1().unwrap(),
+                    )
+                })
+            })
+            .unwrap();
+        let load = || {
+            let mut page = PageDocSession::new(guid.as_str(), 42).unwrap();
+            page.apply_remote_update_v1(&base).unwrap();
+            page
+        };
+        let open = || {
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    *view.page_mut().unwrap() = load();
+                    view.refresh_document();
+                    let ids = ["shape-a", "shape-b", "shape-c", "frame-empty"];
+                    view.edgeless_set_selection(ids.map(str::to_owned), cx);
+                })
+            })
+            .unwrap();
+            headless.request_frame();
+        };
+
+        // The second command of each pair runs before the next frame.
+        let chains: [[(AlignOp, Frames); 2]; 2] = [
+            [
+                (
+                    Left,
+                    [
+                        ("shape-a", [420.0, 160.0, 150.0, 84.0]),
+                        ("shape-b", [420.0, 180.0, 150.0, 84.0]),
+                        ("shape-c", [420.0, 140.0, 140.0, 84.0]),
+                        ("frame-empty", [420.0, 440.0, 220.0, 110.0]),
+                    ],
+                ),
+                (
+                    Bottom,
+                    [
+                        ("shape-a", [420.0, 466.0, 150.0, 84.0]),
+                        ("shape-b", [420.0, 466.0, 150.0, 84.0]),
+                        ("shape-c", [420.0, 466.0, 140.0, 84.0]),
+                        ("frame-empty", [420.0, 440.0, 220.0, 110.0]),
+                    ],
+                ),
+            ],
+            [
+                (
+                    DistributeH,
+                    [
+                        ("shape-a", [420.0, 160.0, 150.0, 84.0]),
+                        ("shape-b", [590.0, 180.0, 150.0, 84.0]),
+                        ("shape-c", [760.0, 140.0, 140.0, 84.0]),
+                        ("frame-empty", [920.0, 440.0, 220.0, 110.0]),
+                    ],
+                ),
+                (
+                    CenterV,
+                    [
+                        ("shape-a", [420.0, 303.0, 150.0, 84.0]),
+                        ("shape-b", [590.0, 303.0, 150.0, 84.0]),
+                        ("shape-c", [760.0, 303.0, 140.0, 84.0]),
+                        ("frame-empty", [920.0, 290.0, 220.0, 110.0]),
+                    ],
+                ),
+            ],
+        ];
+        for chain in chains {
+            open();
+            app.update(|cx| {
+                win.update(cx, |view, _, cx| {
+                    let mut twin = load();
+                    // Map values have no fixed key order in a full update, so this compares
+                    // every byte that the edits added. The snapshots cover the full page.
+                    let same = |page: &PageDocSession, twin: &PageDocSession, step: &str| {
+                        assert_eq!(
+                            page.encode_diff_v1(&base_state).unwrap(),
+                            twin.encode_diff_v1(&base_state).unwrap(),
+                            "{step}"
+                        );
+                        assert_eq!(
+                            page.read_page_snapshot().unwrap(),
+                            twin.read_page_snapshot().unwrap(),
+                            "{step}"
+                        );
+                    };
+                    for (op, frames) in chain {
+                        assert!(view.edgeless_align_selection(op, cx));
+                        twin.structural_edit(1_000, |page| {
+                            for (id, xywh) in frames {
+                                if id == "frame-empty" {
+                                    page.set_block_xywh(id, xywh, 1_000)?;
+                                } else {
+                                    let xywh = Any::String(PageDocSession::format_xywh(xywh));
+                                    let value = SessionValue::Any(xywh);
+                                    page.set_surface_element_field(
+                                        "surf", id, "xywh", value, 1_000,
+                                    )?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        let page = view.page().unwrap();
+                        assert!(!page.has_validation_shadow(), "{op:?}");
+                        same(page, &twin, &format!("{op:?}"));
+                        assert_eq!(
+                            view.page_snapshot().unwrap(),
+                            &twin.read_page_snapshot().unwrap()
+                        );
+                    }
+                    let page = view.page_mut().unwrap();
+                    for step in ["undo", "undo", "redo", "redo"] {
+                        let run = if step == "undo" {
+                            PageDocSession::undo
+                        } else {
+                            PageDocSession::redo
+                        };
+                        assert_eq!(
+                            run(page).unwrap().map(|commit| commit.update),
+                            run(&mut twin).unwrap().map(|commit| commit.update)
+                        );
+                        same(page, &twin, step);
+                    }
+                })
+            })
+            .unwrap();
+        }
+
+        open();
+        app.update(|cx| {
+            win.update(cx, |view, _, cx| {
+                assert!(view.edgeless_align_selection(AutoResize, cx));
+                assert!(view.page().unwrap().has_validation_shadow());
+            })
+        })
+        .unwrap();
     }
 }

@@ -3,6 +3,7 @@
 use blocksuite_playground_doc::{
     DocResult,
     read::{BlockContent, BlockNode},
+    session::FormatWrite,
 };
 use serde_json::Value;
 use y_octo::{Any, TextAttributes};
@@ -372,25 +373,18 @@ impl PlaygroundView {
         let page = self.page_mut()?;
         let before = sel.snapshot(page)?;
         page.stop_capturing()?;
-        let link_url = url.clone();
-        let commit = page.structural_edit(now, |page| {
-            for (id, from, len) in &ranges {
-                page.format_text(
-                    id,
-                    "prop:text",
-                    *from,
-                    *len,
-                    TextAttributes::from([("link".into(), Any::String(link_url.clone()))]),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
+        let attrs = TextAttributes::from([("link".to_owned(), Any::String(url))]);
+        let formats: Vec<FormatWrite<'_>> = ranges
+            .iter()
+            .map(|(id, from, len)| (id.as_str(), "prop:text", *from, *len, attrs.clone()))
+            .collect();
+        let commit = page.format_text_and_props(&[], &formats, now)?;
         if commit.is_some() {
             page.set_undo_selection_snapshot(before)?;
         }
         self.editor.last_typing = None;
         let dirty = (a == b).then_some(start.block_id.as_str());
+        drop(layout);
         self.did_edit(commit, dirty, w, cx);
         Ok(true)
     }
@@ -532,6 +526,142 @@ mod tests {
                     let cached = view.edgeless.cached_note_layout(&note_id).unwrap();
                     let fresh = view.fresh_active_flow_layout(w, cx).unwrap();
                     assert!(std::rc::Rc::ptr_eq(&cached, &fresh));
+                })
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn url_paste_links_the_selection_directly_like_the_structural_edit() {
+        use blocksuite_playground_doc::{
+            schema::{BlockSpec, ParagraphType},
+            session::PageDocSession,
+        };
+
+        const URL: &str = "https://affine.pro/docs";
+        const LINES: [&str; 3] = ["First 😀 line", "Second line", "Third line"];
+
+        let load = || {
+            let mut built = PageDocSession::new(crate::HOME_PAGE_ID, 9).unwrap();
+            built
+                .untracked_edit(|page| {
+                    let title = "Links".into();
+                    page.add_block("root", BlockSpec::Page { title }, None, None, 0)?;
+                    page.add_block(
+                        "note",
+                        BlockSpec::Note { xywh: None },
+                        Some("root"),
+                        None,
+                        0,
+                    )?;
+                    for (n, text) in LINES.into_iter().enumerate() {
+                        let spec = BlockSpec::Paragraph {
+                            paragraph_type: ParagraphType::Text,
+                            text: text.into(),
+                        };
+                        page.add_block(format!("p{n}"), spec, Some("note"), None, 0)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let bytes = built.encode_update_v1().unwrap();
+            let mut doc = crate::DocState::new("links", 22).unwrap();
+            doc.workspace
+                .create_page(crate::HOME_PAGE_ID, "Links", 0)
+                .unwrap();
+            let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
+            page.apply_remote_update_v1(&bytes).unwrap();
+            doc
+        };
+        let item = ui::ClipboardItem::new_string(URL.into());
+        let linked = |view: &PlaygroundView| -> Vec<String> {
+            (0..LINES.len())
+                .map(|n| {
+                    let node = view.page_snapshot().unwrap().block(&format!("p{n}"));
+                    let BlockContent::Paragraph { text, .. } = &node.unwrap().content else {
+                        panic!("expected a paragraph");
+                    };
+                    text.delta
+                        .iter()
+                        .filter_map(|op| match op {
+                            y_octo::TextDeltaOp::Insert {
+                                insert: y_octo::TextInsert::Text(text),
+                                format: Some(marks),
+                            } if marks.get("link") == Some(&Any::String(URL.into())) => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+
+        let session = crate::tests::open(900, 600, crate::PlaygroundOptions::default());
+        session.headless.request_frame();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, w, cx| {
+                    for (anchor, focus, expected) in [
+                        (("p0", 6), ("p0", 13), ["😀 line", "", ""]),
+                        (("p1", 6), ("p1", 0), ["", "Second", ""]),
+                        (("p0", 6), ("p2", 5), ["😀 line", "Second line", "Third"]),
+                    ] {
+                        let selection = DocumentSelection {
+                            anchor: DocPoint::new(anchor.0, anchor.1),
+                            focus: DocPoint::new(focus.0, focus.1),
+                        };
+                        let mut runs = Vec::new();
+                        for structural in [false, true] {
+                            let mut doc = load();
+                            if structural {
+                                // Raw session access makes the document refuse the direct path.
+                                let page = doc.workspace.page_mut(crate::HOME_PAGE_ID).unwrap();
+                                let _ = page.inner_mut();
+                            }
+                            view.set_document(doc, cx);
+                            view.select_document_range(selection.clone(), w, cx);
+                            let mut states = Vec::new();
+                            let mut record = |view: &PlaygroundView| {
+                                states.push(view.page().unwrap().encode_update_v1().unwrap());
+                            };
+                            assert!(view.try_paste_url_as_link(&item, w, cx).unwrap());
+                            assert_eq!(view.page().unwrap().has_validation_shadow(), structural);
+                            assert_eq!(linked(view), expected);
+                            record(view);
+                            view.history(false, w, cx).unwrap();
+                            assert_eq!(linked(view), ["", "", ""]);
+                            assert_eq!(view.document_selection(), Some(&selection));
+                            assert!(!view.page().unwrap().can_undo());
+                            record(view);
+                            view.history(true, w, cx).unwrap();
+                            assert_eq!(linked(view), expected);
+                            record(view);
+                            runs.push(states);
+                        }
+                        assert!(runs[0] == runs[1], "{anchor:?}..{focus:?}");
+                    }
+
+                    // A block that the document lost after the last layout fails the whole paste.
+                    view.set_document(load(), cx);
+                    let selection = DocumentSelection {
+                        anchor: DocPoint::new("p0", 0),
+                        focus: DocPoint::new("p2", 5),
+                    };
+                    view.select_document_range(selection, w, cx);
+                    let page = view.page_mut().unwrap();
+                    page.structural_edit(0, |page| {
+                        page.delete_blocks_and_elements_with_connectors(&["p1"], &[], 0)
+                            .map(drop)
+                    })
+                    .unwrap();
+                    let before = page.encode_update_v1().unwrap();
+                    let commits = page.local_commits();
+                    assert!(view.try_paste_url_as_link(&item, w, cx).is_err());
+                    let page = view.page().unwrap();
+                    assert_eq!(page.encode_update_v1().unwrap(), before);
+                    assert_eq!(page.local_commits(), commits);
                 })
                 .unwrap();
         });
