@@ -4,7 +4,7 @@ pub(super) use slash_apply::{build_mention_chip_delta, build_reference_chips_del
 pub(super) use blocksuite_playground_doc::{
     DocError, DocResult,
     read::{BlockContent, BlockNode, TextAlign as BlockAlign},
-    schema::{BlockSpec, ListType, ParagraphType},
+    schema::ListType,
     session::{PageDocSession, SelectionSnapshot},
 };
 pub(super) use ui::{Context, Window};

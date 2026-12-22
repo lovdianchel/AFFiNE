@@ -108,7 +108,7 @@ impl PlaygroundView {
             }
         };
         let spec = command.block_spec();
-        let splice = if strip.is_none() && matches!(plan, SlashPlan::Convert { .. }) {
+        let splice = if matches!(plan, SlashPlan::Convert { .. }) {
             self.paragraph_kind_splice_candidate(&snapshot, &spec, || Some((parent, slot)))
         } else {
             None
@@ -117,50 +117,32 @@ impl PlaygroundView {
         let before = self.selection_snapshot();
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
-        let commit = if strip.is_none() && matches!(plan, SlashPlan::Convert { .. }) {
-            page.convert_block_flavour(block_id, &fresh, spec, now)?
-        } else {
-            page.structural_edit(now, |page| {
+        let commit = match &plan {
+            SlashPlan::Convert { .. } => match strip {
+                Some(range) => {
+                    page.remove_text_and_convert_block(block_id, range, &fresh, spec, now)?
+                }
+                None => page.convert_block_flavour(block_id, &fresh, spec, now)?,
+            },
+            SlashPlan::Insert { .. } => page.structural_edit(now, |page| {
                 if let Some((slash, len)) = strip {
                     page.remove_text(block_id, "prop:text", slash, len, now)?;
                 }
-                match &plan {
-                    SlashPlan::Convert { .. } => {
-                        page.convert_block_flavour(block_id, &fresh, command.block_spec(), now)?;
-                    }
-                    SlashPlan::Insert { .. } => {
-                        page.add_block(
-                            &fresh,
-                            command.block_spec(),
-                            Some(parent_id),
-                            Some(slot as u64 + 1),
-                            now,
-                        )?;
-                        if numbered {
-                            page.correct_numbered_order_from(parent_id, slot + 1, 1)?;
-                        }
-                    }
-                    SlashPlan::Divider { trailing: last, .. } => {
-                        page.add_block(
-                            &fresh,
-                            BlockSpec::Divider,
-                            Some(parent_id),
-                            Some(slot as u64 + 1),
-                            now,
-                        )?;
-                        if *last {
-                            page.add_block(
-                                &trailing,
-                                SlashCommand::Paragraph(ParagraphType::Text).block_spec(),
-                                Some(parent_id),
-                                Some(slot as u64 + 2),
-                                now,
-                            )?;
-                        }
-                    }
+                let at = slot as u64 + 1;
+                page.add_block(&fresh, spec, Some(parent_id), Some(at), now)?;
+                if numbered {
+                    page.correct_numbered_order_from(parent_id, slot + 1, 1)?;
                 }
                 Ok(())
-            })?
+            })?,
+            SlashPlan::Divider { trailing: last, .. } => page.insert_divider_after(
+                block_id,
+                (parent_id, slot),
+                strip,
+                &fresh,
+                last.then_some(trailing.as_str()),
+                now,
+            )?,
         };
         if commit.is_some()
             && let Some(before) = before
@@ -428,11 +410,16 @@ enum SlashPlan {
 mod tests {
     use std::sync::Arc;
 
+    use blocksuite_playground_doc::schema::ParagraphType;
     use ui::EntityInputHandler;
 
     use super::*;
-    use crate::overlays::view_slash_blocks::ime_menu_tests::{
-        children, node, open_doc, plain, select, with,
+    use crate::{
+        layout_splice::FlowSpliceOp,
+        overlays::{
+            tests::Session,
+            view_slash_blocks::ime_menu_tests::{children, node, open_doc, plain, select, with},
+        },
     };
 
     const HEADING: SlashCommand = SlashCommand::Paragraph(ParagraphType::H2);
@@ -551,33 +538,160 @@ mod tests {
         }
     }
 
-    #[test]
-    fn typed_slash_heading_validates_and_undo_restores_prefix_and_type() {
-        let session = open_doc(&[("p", "Text", None)], clear_history);
-        select(&session, ("p", 0), ("p", 0));
-        with(&session, |view, window, cx| {
-            view.replace_text_in_range(None, "/h2", window, cx);
+    fn type_command(session: &Session, offset: u64, command: &str) {
+        select(session, ("p", offset), ("p", offset));
+        with(session, |view, window, cx| {
+            view.replace_text_in_range(None, "/", window, cx);
+            view.replace_text_in_range(None, command, window, cx);
             assert!(!view.page().unwrap().has_validation_shadow());
-            view.run_slash_command("p", HEADING, true, window, cx)
-                .unwrap();
-            assert!(view.page().unwrap().has_validation_shadow());
         });
-        assert_eq!(plain(&session, "p").as_deref(), Some("Text"));
-        assert!(matches!(
-            node(&session, "p").unwrap().content,
-            BlockContent::Paragraph {
-                kind: ParagraphType::H2,
-                ..
-            }
-        ));
-        session.undo();
-        assert_eq!(plain(&session, "p").as_deref(), Some("/h2Text"));
-        assert!(matches!(
-            node(&session, "p").unwrap().content,
-            BlockContent::Paragraph {
-                kind: ParagraphType::Text,
-                ..
-            }
-        ));
+        session.settle();
+    }
+
+    #[test]
+    fn typed_slash_heading_splices_the_layout_and_undo_restores_the_command() {
+        for (text, offset, typed) in [("Text", 0, "/h2Text"), ("🦀a尾", 3, "🦀a/h2尾")] {
+            let session = open_doc(
+                &[
+                    ("before", "Before", None),
+                    ("p", text, None),
+                    ("after", "After", None),
+                ],
+                |_| {},
+            );
+            type_command(&session, offset, "h2");
+            assert_eq!(plain(&session, "p").as_deref(), Some(typed));
+            let check = |kind, text: &str, caret| {
+                assert_eq!(plain(&session, "p").as_deref(), Some(text));
+                assert!(matches!(
+                    node(&session, "p").unwrap().content,
+                    BlockContent::Paragraph { kind: actual, .. } if actual == kind
+                ));
+                session.view(|view, _| {
+                    assert_eq!(
+                        view.document_selection(),
+                        Some(&DocumentSelection::caret(DocPoint::new("p", caret)))
+                    );
+                });
+            };
+            with(&session, |view, window, cx| {
+                let blocks = view.layout.as_ref().unwrap().1.blocks.as_ptr();
+                view.run_slash_command("p", HEADING, true, window, cx)
+                    .unwrap();
+                assert!(!view.page().unwrap().has_validation_shadow());
+                assert!(matches!(
+                    view.pending_flow_splice.as_ref().map(|hint| &hint.op),
+                    Some(FlowSpliceOp::ParagraphKind { parent_id, slot: 1, block_id })
+                        if parent_id == "n" && block_id == "p"
+                ));
+                let width = view
+                    .current_page_geometry(f32::from(window.viewport_size().width))
+                    .column_width;
+                let layout = view.ensure_layout(width, window).unwrap();
+                assert_eq!(layout.stats.laid_out, 1);
+                assert_eq!(layout.blocks.as_ptr(), blocks);
+            });
+            check(ParagraphType::H2, text, offset);
+
+            let capture = || {
+                with(&session, |view, window, _| {
+                    let layout = &view.layout.as_ref().unwrap().1;
+                    let geometry: Vec<_> = layout
+                        .blocks
+                        .iter()
+                        .map(|b| (b.block_id.clone(), b.x, b.y, b.body.width, b.body.height))
+                        .collect();
+                    let image = window.render_to_image().unwrap();
+                    (layout.stats.laid_out, layout.height, geometry, image)
+                })
+            };
+            session.settle();
+            let (_, height, geometry, image) = capture();
+            with(&session, |view, _, cx| {
+                view.layout = None;
+                view.flow = crate::block_flow::BlockFlow::new();
+                cx.notify();
+            });
+            session.frame();
+            let (laid_out, cold_height, cold_geometry, cold_image) = capture();
+            assert_eq!(laid_out, cold_geometry.len());
+            assert_eq!((height, geometry), (cold_height, cold_geometry));
+            assert!(
+                image == cold_image,
+                "{text}: the cold layout has equal pixels"
+            );
+
+            session.undo();
+            check(ParagraphType::Text, typed, offset + 3);
+            with(&session, |view, window, cx| {
+                view.history(true, window, cx).unwrap();
+            });
+            check(ParagraphType::H2, text, offset);
+        }
+    }
+
+    #[test]
+    fn typed_slash_divider_places_the_caret_and_restores_history_without_validation() {
+        for last in [false, true] {
+            let blocks = if last {
+                [("other", "Other", None), ("p", "🦀a尾", None)]
+            } else {
+                [("p", "🦀a尾", None), ("other", "Other", None)]
+            };
+            let session = open_doc(&blocks, |_| {});
+            type_command(&session, 3, "divider");
+            let before = children(&session, "n");
+            with(&session, |view, window, cx| {
+                view.run_slash_command("p", SlashCommand::Divider, true, window, cx)
+                    .unwrap();
+                assert!(!view.page().unwrap().has_validation_shadow());
+            });
+            let after = children(&session, "n");
+            let caret = if last {
+                let [other, p, divider, trailing] = after.as_slice() else {
+                    panic!("expected a divider and a paragraph, got {after:?}");
+                };
+                assert_eq!([other, p], ["other", "p"]);
+                assert_ne!(divider, trailing);
+                assert_eq!(plain(&session, trailing).as_deref(), Some(""));
+                trailing
+            } else {
+                let [p, _, other] = after.as_slice() else {
+                    panic!("expected one divider, got {after:?}");
+                };
+                assert_eq!([p, other], ["p", "other"]);
+                other
+            };
+            let divider = &after[if last { 2 } else { 1 }];
+            let check_inserted = || {
+                assert_eq!(children(&session, "n"), after);
+                assert_eq!(plain(&session, "p").as_deref(), Some("🦀a尾"));
+                assert!(matches!(
+                    node(&session, divider).unwrap().content,
+                    BlockContent::Divider
+                ));
+            };
+            check_inserted();
+            session.view(|view, _| {
+                assert_eq!(
+                    view.document_selection(),
+                    Some(&DocumentSelection::caret(DocPoint::new(caret, 0)))
+                );
+            });
+
+            session.undo();
+            assert_eq!(children(&session, "n"), before);
+            assert_eq!(plain(&session, "p").as_deref(), Some("🦀a/divider尾"));
+            session.view(|view, _| {
+                assert_eq!(
+                    view.document_selection(),
+                    Some(&DocumentSelection::caret(DocPoint::new("p", 11)))
+                );
+            });
+            with(&session, |view, window, cx| {
+                view.history(true, window, cx).unwrap();
+            });
+            check_inserted();
+        }
     }
 }

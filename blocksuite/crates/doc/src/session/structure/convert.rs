@@ -2,7 +2,7 @@ use y_octo::{Any, SessionReadValue, SessionValue, StateVector, TypeTarget};
 
 use crate::{
     DocError, DocResult,
-    schema::{BlockSpec, ListType},
+    schema::{BlockSpec, ListType, ParagraphType},
 };
 
 #[cfg(test)]
@@ -12,6 +12,46 @@ use super::{PageCommit, PageDocSession, block_target, child_values, children_tar
 enum DirectConvert {
     Committed(PageCommit),
     Fallback,
+}
+
+/// A text range to remove from the block `id`, and the dividers to insert beside it.
+struct DividerInsert<'a> {
+    id: &'a str,
+    parent: &'a str,
+    /// The slot of `id` in `parent`.
+    index: usize,
+    /// The UTF-16 offset and length of the text to remove.
+    strip: Option<(u64, u64)>,
+    divider_id: &'a str,
+    /// The slot of the new divider: before or after `id`.
+    at: usize,
+    /// An empty paragraph to add after the divider.
+    trailing_id: Option<&'a str>,
+}
+
+fn empty_paragraph() -> BlockSpec {
+    BlockSpec::Paragraph {
+        paragraph_type: ParagraphType::Text,
+        text: String::new(),
+    }
+}
+
+/// `true` when `entries` holds the four `sys:*` fields and `props`, all without content.
+fn is_empty_leaf(entries: &[(String, SessionValue)], props: &[&str]) -> bool {
+    let sys = ["sys:id", "sys:flavour", "sys:version", "sys:children"];
+    entries.len() == sys.len() + props.len()
+        && entries
+            .iter()
+            .zip(sys.iter().chain(props))
+            .all(|((key, value), expected)| {
+                key == expected
+                    && match (key.as_str(), value) {
+                        ("sys:children", SessionValue::Array(values)) => values.is_empty(),
+                        ("prop:text", SessionValue::Text(delta)) => delta.is_empty(),
+                        ("sys:children" | "prop:text", _) => false,
+                        (_, value) => matches!(value, SessionValue::Any(_)),
+                    }
+            })
 }
 
 impl PageDocSession {
@@ -49,63 +89,54 @@ impl PageDocSession {
         spec: BlockSpec,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        match self.try_remove_prefix_and_convert_paragraph_direct(
-            id,
-            prefix_end,
-            &spec,
-            now_ms,
-            u32::MAX.into(),
-        )? {
+        self.remove_text_and_convert_block(id, (0, prefix_end), replacement_id, spec, now_ms)
+    }
+
+    /// Remove a UTF-16 `(offset, length)` range of text and convert the block in one undo step.
+    pub fn remove_text_and_convert_block(
+        &mut self,
+        id: &str,
+        range: (u64, u64),
+        replacement_id: &str,
+        spec: BlockSpec,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        match self.try_remove_text_and_convert_direct(id, range, &spec, now_ms, u32::MAX.into())? {
             DirectConvert::Committed(commit) => Ok(commit),
             DirectConvert::Fallback => self.structural_edit(now_ms, |page| {
-                page.remove_text(id, "prop:text", 0, prefix_end, now_ms)?;
+                page.remove_text(id, "prop:text", range.0, range.1, now_ms)?;
                 page.convert_markdown_block(id, replacement_id, spec, now_ms)?;
                 Ok(())
             }),
         }
     }
 
-    fn try_remove_prefix_and_convert_paragraph_direct(
+    fn try_remove_text_and_convert_direct(
         &mut self,
         id: &str,
-        prefix_end: u64,
+        (start, len): (u64, u64),
         spec: &BlockSpec,
         now_ms: u64,
         item_limit: u64,
     ) -> DocResult<DirectConvert> {
-        let BlockSpec::Paragraph { paragraph_type, .. } = spec else {
-            return Ok(DirectConvert::Fallback);
-        };
-        if self.session.client_required()
-            || self.session.tx_depth() != 0
-            || self.had_raw_inner_mut
-            || self.had_failed_remote_apply
-            || self.block_flavour(id)? != "affine:paragraph"
-        {
+        if self.requires_structural_edit() {
             return Ok(DirectConvert::Fallback);
         }
-
-        let block = block_target(id);
-        let target_type = paragraph_type.as_str();
-        let current_type = self.session.get_map_value(&block, "prop:type")?;
-        let same_type = match &current_type {
-            None => false,
-            Some(SessionReadValue::Any(Any::String(current))) => current == target_type,
-            _ => return Ok(DirectConvert::Fallback),
+        let Some((block, target_type, same_type)) = self.same_flavour_type(id, spec)? else {
+            return Ok(DirectConvert::Fallback);
         };
         if !self.verify_mounted_in_clean_topology(id)? {
             return Ok(DirectConvert::Fallback);
         }
-        let Some(SessionReadValue::Text(text_id)) =
-            self.session.get_map_value(&block, "prop:text")?
+        let Some(SessionReadValue::Text(text)) = self.session.get_map_value(&block, "prop:text")?
         else {
             return Ok(DirectConvert::Fallback);
         };
-        let text_target = TypeTarget::Identity(text_id);
-        if !self.can_remove_markdown_prefix(&text_target, prefix_end)? {
+        let text = TypeTarget::Identity(text);
+        if !self.can_remove_text_range(&text, start, len)? {
             return Ok(DirectConvert::Fallback);
         }
-        if prefix_end == 0 && same_type {
+        if len == 0 && same_type {
             self.stop_capturing()?;
             self.advance_time(now_ms)?;
             return Ok(DirectConvert::Committed(None));
@@ -115,8 +146,8 @@ impl PageDocSession {
             return Ok(DirectConvert::Fallback);
         }
         let commit = self.run_direct_undo_step(now_ms, None, |session, _| {
-            if prefix_end > 0 {
-                session.text_remove(&text_target, 0, prefix_end)?;
+            if len > 0 {
+                session.text_remove(&text, start, len)?;
             }
             if !same_type {
                 session.map_set(
@@ -140,86 +171,133 @@ impl PageDocSession {
         divider_id: &str,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        match self.try_insert_markdown_divider_direct(
+        let edit = DividerInsert {
             id,
-            (parent, slot),
-            prefix_end,
+            parent,
+            index: slot,
+            strip: Some((0, prefix_end)),
             divider_id,
-            now_ms,
-            u32::MAX.into(),
-        )? {
+            at: slot,
+            trailing_id: None,
+        };
+        self.insert_divider(&edit, now_ms)
+    }
+
+    /// Remove an optional UTF-16 `(offset, length)` range of text from the block at `slot` and
+    /// insert a divider after the block in one undo step. `trailing_id` adds an empty paragraph
+    /// after the divider.
+    pub fn insert_divider_after(
+        &mut self,
+        id: &str,
+        (parent, slot): (&str, usize),
+        strip: Option<(u64, u64)>,
+        divider_id: &str,
+        trailing_id: Option<&str>,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        let at = slot
+            .checked_add(1)
+            .ok_or_else(|| DocError::InvalidState(format!("slot {slot} is too large")))?;
+        let edit = DividerInsert {
+            id,
+            parent,
+            index: slot,
+            strip,
+            divider_id,
+            at,
+            trailing_id,
+        };
+        self.insert_divider(&edit, now_ms)
+    }
+
+    fn insert_divider(&mut self, edit: &DividerInsert<'_>, now_ms: u64) -> DocResult<PageCommit> {
+        match self.try_insert_divider_direct(edit, now_ms, u32::MAX.into())? {
             DirectConvert::Committed(commit) => Ok(commit),
             DirectConvert::Fallback => self.structural_edit(now_ms, |page| {
-                page.remove_text(id, "prop:text", 0, prefix_end, now_ms)?;
+                if let Some((start, len)) = edit.strip {
+                    page.remove_text(edit.id, "prop:text", start, len, now_ms)?;
+                }
+                let parent = Some(edit.parent);
+                let at = edit.at as u64;
                 page.add_block(
-                    divider_id,
+                    edit.divider_id,
                     BlockSpec::Divider,
-                    Some(parent),
-                    Some(slot as u64),
+                    parent,
+                    Some(at),
                     now_ms,
                 )?;
+                if let Some(id) = edit.trailing_id {
+                    page.add_block(id, empty_paragraph(), parent, Some(at + 1), now_ms)?;
+                }
                 Ok(())
             }),
         }
     }
 
-    fn try_insert_markdown_divider_direct(
+    fn try_insert_divider_direct(
         &mut self,
-        id: &str,
-        (parent, index): (&str, usize),
-        prefix_end: u64,
-        divider_id: &str,
+        edit: &DividerInsert<'_>,
         now_ms: u64,
         item_limit: u64,
     ) -> DocResult<DirectConvert> {
-        if self.session.client_required()
-            || self.session.tx_depth() != 0
-            || self.had_raw_inner_mut
-            || self.had_failed_remote_apply
-            || divider_id.is_empty()
-            || divider_id == id
-            || divider_id == parent
-            || parent == id
-            || self
-                .session
-                .get_map_value(&self.blocks_target, divider_id)?
-                .is_some()
-        {
+        let &DividerInsert {
+            id,
+            parent,
+            index,
+            strip,
+            divider_id,
+            at,
+            trailing_id,
+        } = edit;
+        if self.requires_structural_edit() || parent == id || trailing_id == Some(divider_id) {
             return Ok(DirectConvert::Fallback);
+        }
+        for fresh in [Some(divider_id), trailing_id].into_iter().flatten() {
+            if fresh.is_empty()
+                || fresh == id
+                || fresh == parent
+                || self
+                    .session
+                    .get_map_value(&self.blocks_target, fresh)?
+                    .is_some()
+            {
+                return Ok(DirectConvert::Fallback);
+            }
         }
         let Some(SessionReadValue::Map(block)) =
             self.session.get_map_value(&self.blocks_target, id)?
         else {
             return Ok(DirectConvert::Fallback);
         };
-        let block = TypeTarget::Identity(block);
-        if !matches!(
-            self.session.get_map_value(&block, "sys:flavour")?,
-            Some(SessionReadValue::Any(Any::String(flavour))) if flavour == "affine:paragraph"
-        ) {
-            return Ok(DirectConvert::Fallback);
+        let mut removal = None;
+        if let Some((start, len)) = strip {
+            let Some(SessionReadValue::Text(text)) = self
+                .session
+                .get_map_value(&TypeTarget::Identity(block), "prop:text")?
+            else {
+                return Ok(DirectConvert::Fallback);
+            };
+            let text = TypeTarget::Identity(text);
+            if !self.can_remove_text_range(&text, start, len)? {
+                return Ok(DirectConvert::Fallback);
+            }
+            removal = (len > 0).then_some((text, start, len));
         }
-        let Some(SessionReadValue::Text(text)) = self.session.get_map_value(&block, "prop:text")?
-        else {
-            return Ok(DirectConvert::Fallback);
+        let divider = BlockSpec::Divider.into_yblock_entries(divider_id);
+        let trailing = trailing_id.map(|id| (id, empty_paragraph().into_yblock_entries(id)));
+        // A divider map, its four fields, and its child reference use six clocks. An empty
+        // paragraph map, its seven fields, and its child reference use nine clocks.
+        // Allow two splits in the text and two splits in the child list for each block.
+        let (types, items, clocks) = if trailing.is_some() {
+            (5, 21, 15)
+        } else {
+            (2, 10, 6)
         };
-        let text = TypeTarget::Identity(text);
-        if !self.can_remove_markdown_prefix(&text, prefix_end)? {
-            return Ok(DirectConvert::Fallback);
-        }
-        let entries = BlockSpec::Divider.into_yblock_entries(divider_id);
-        // The map, its four fields, and the child reference use six clocks.
-        // Allow two splits in the text and two splits in the child list.
-        if !matches!(
-            entries.as_slice(),
-            [(id_key, SessionValue::Any(Any::String(_))),
-             (flavour_key, SessionValue::Any(Any::String(_))),
-             (version_key, SessionValue::Any(Any::Integer(_))),
-             (children_key, SessionValue::Array(values))]
-                if id_key == "sys:id" && flavour_key == "sys:flavour"
-                    && version_key == "sys:version" && children_key == "sys:children"
-                    && values.is_empty()
-        ) || !self.markdown_write_fits(2, 10, 6, item_limit)?
+        if !is_empty_leaf(&divider, &[])
+            || !trailing.as_ref().is_none_or(|(_, entries)| {
+                is_empty_leaf(entries, &["prop:type", "prop:text", "prop:collapsed"])
+            })
+            || !self.markdown_write_fits(types, items, clocks, item_limit)?
         {
             return Ok(DirectConvert::Fallback);
         }
@@ -240,8 +318,10 @@ impl PageDocSession {
         let graph = self.clean_topology.borrow();
         let scanned;
         let siblings = if let Some(graph) = graph.as_ref() {
-            if graph.is_referenced(divider_id)
-                || graph.children(divider_id).is_some()
+            let in_graph = |id: &str| graph.is_referenced(id) || graph.children(id).is_some();
+            if !graph.is_clean_single_parent()
+                || in_graph(divider_id)
+                || trailing_id.is_some_and(in_graph)
                 || !matches!(graph.parent_slot(id), Ok(found) if found == (parent, slot))
             {
                 return Ok(DirectConvert::Fallback);
@@ -255,7 +335,9 @@ impl PageDocSession {
             if had_dups
                 || irregular
                 || list.get(index).is_none_or(|value| value != id)
-                || list.iter().any(|value| value == divider_id)
+                || list
+                    .iter()
+                    .any(|value| value == divider_id || Some(value.as_str()) == trailing_id)
             {
                 return Ok(DirectConvert::Fallback);
             }
@@ -272,7 +354,8 @@ impl PageDocSession {
         let Some(last) = siblings.last() else {
             return Ok(DirectConvert::Fallback);
         };
-        if len.checked_add(1).is_none() {
+        let added = 1 + u64::from(trailing.is_some());
+        if len.checked_add(added).is_none() || (trailing.is_some() && at as u64 != len) {
             return Ok(DirectConvert::Fallback);
         }
         let slots_match = child_is(slot, id)?
@@ -285,45 +368,58 @@ impl PageDocSession {
         }
 
         let graph = self.clean_topology.take();
+        let at = at as u64;
         let commit = self.run_direct_undo_step(now_ms, None, |session, blocks| {
-            if prefix_end > 0 {
-                session.text_remove(&text, 0, prefix_end)?;
+            if let Some((text, start, len)) = &removal {
+                session.text_remove(text, *start, *len)?;
             }
-            session.map_set(blocks, divider_id.to_owned(), SessionValue::Map(entries))?;
-            session.array_insert(
-                &children,
-                slot,
-                vec![SessionValue::Any(Any::String(divider_id.to_owned()))],
-            )?;
+            // Keep each map write before its child insert to preserve the CRDT clock order.
+            for (at, (id, entries)) in
+                (at..).zip([(divider_id, divider)].into_iter().chain(trailing))
+            {
+                session.map_set(blocks, id.to_owned(), SessionValue::Map(entries))?;
+                session.array_insert(
+                    &children,
+                    at,
+                    vec![SessionValue::Any(Any::String(id.to_owned()))],
+                )?;
+            }
             Ok(())
         })?;
         if commit.is_some()
             && let Some(mut graph) = graph
-            && graph.add_block(divider_id, Some(parent), Some(slot))
+            && graph.add_block(divider_id, Some(parent), Some(at))
+            && trailing_id.is_none_or(|id| graph.add_block(id, Some(parent), Some(at + 1)))
         {
             self.store_clean_topology(graph);
         }
         Ok(DirectConvert::Committed(commit))
     }
 
-    fn can_remove_markdown_prefix(&self, target: &TypeTarget, end: u64) -> DocResult<bool> {
-        let len = self.session.read_text_len(target)?;
-        if end == 0 || end > len {
-            return Ok(end == 0);
-        }
-        let text = self.session.read_text_string(target)?;
-        if text.encode_utf16().count() as u64 != len {
+    fn requires_structural_edit(&self) -> bool {
+        self.session.client_required()
+            || self.session.tx_depth() != 0
+            || self.had_raw_inner_mut
+            || self.had_failed_remote_apply
+    }
+
+    /// `true` when the text holds only characters and both ends of the range are between them.
+    /// An empty range removes no text. It must only start inside the text or at its end.
+    fn can_remove_text_range(&self, target: &TypeTarget, start: u64, len: u64) -> DocResult<bool> {
+        let text_len = self.session.read_text_len(target)?;
+        let Some(end) = start.checked_add(len).filter(|end| *end <= text_len) else {
             return Ok(false);
+        };
+        if len == 0 {
+            return Ok(true);
         }
-        Ok(end == len
-            || text
-                .chars()
-                .scan(0, |offset, ch| {
-                    *offset += ch.len_utf16() as u64;
-                    Some(*offset)
-                })
-                .take_while(|offset| *offset <= end)
-                .any(|offset| offset == end))
+        let mut offset = 0;
+        let mut ends = usize::from(start == 0);
+        for ch in self.session.read_text_string(target)?.chars() {
+            offset += ch.len_utf16() as u64;
+            ends += usize::from(offset == start || offset == end);
+        }
+        Ok(offset == text_len && ends == 2)
     }
 
     fn markdown_write_fits(
@@ -366,6 +462,50 @@ impl PageDocSession {
         res
     }
 
+    /// The block, its target `prop:type`, and whether the block has that type already. Returns
+    /// `None` when the conversion must write more than `prop:type`.
+    fn same_flavour_type(
+        &self,
+        id: &str,
+        spec: &BlockSpec,
+    ) -> DocResult<Option<(TypeTarget, &'static str, bool)>> {
+        let (target_flavour, target_type) = match spec {
+            BlockSpec::Paragraph { paragraph_type, .. } => {
+                ("affine:paragraph", paragraph_type.as_str())
+            }
+            BlockSpec::List {
+                list_type: list_type @ (ListType::Bulleted | ListType::Toggle),
+                checked: false,
+                order: None,
+                ..
+            } => ("affine:list", list_type.as_str()),
+            _ => return Ok(None),
+        };
+        if self.block_flavour(id)? != target_flavour {
+            return Ok(None);
+        }
+        let block = block_target(id);
+        let is_list = target_flavour == "affine:list";
+        let same_type = match self.session.get_map_value(&block, "prop:type")? {
+            None => false,
+            Some(SessionReadValue::Any(Any::String(current)))
+                if !is_list || (current != "numbered" && current != "todo") =>
+            {
+                current == target_type
+            }
+            _ => return Ok(None),
+        };
+        if is_list
+            && (self.session.get_map_value(&block, "prop:checked")?
+                != Some(SessionReadValue::Any(Any::False))
+                || self.session.get_map_value(&block, "prop:order")?
+                    != Some(SessionReadValue::Any(Any::Null)))
+        {
+            return Ok(None);
+        }
+        Ok(Some((block, target_type, same_type)))
+    }
+
     fn try_convert_same_flavour_type_direct(
         &mut self,
         id: &str,
@@ -375,43 +515,13 @@ impl PageDocSession {
         if self.session.tx_depth() > 0 || self.session.client_required() {
             return Ok(DirectConvert::Fallback);
         }
-        let (target_flavour, target_type, check_list_defaults) = match spec {
-            BlockSpec::Paragraph { paragraph_type, .. } => {
-                ("affine:paragraph", paragraph_type.as_str(), false)
-            }
-            BlockSpec::List {
-                list_type: list_type @ (ListType::Bulleted | ListType::Toggle),
-                checked: false,
-                order: None,
-                ..
-            } => ("affine:list", list_type.as_str(), true),
-            _ => return Ok(DirectConvert::Fallback),
-        };
-        if self.block_flavour(id)? != target_flavour {
+        let Some((block, target_type, same_type)) = self.same_flavour_type(id, spec)? else {
             return Ok(DirectConvert::Fallback);
-        }
-        let block = block_target(id);
-        let current_type = self.session.get_map_value(&block, "prop:type")?;
-        if check_list_defaults {
-            if matches!(
-                &current_type,
-                Some(SessionReadValue::Any(Any::String(t)))
-                    if t == "numbered" || t == "todo"
-            ) {
-                return Ok(DirectConvert::Fallback);
-            }
-            if self.session.get_map_value(&block, "prop:checked")?
-                != Some(SessionReadValue::Any(Any::False))
-                || self.session.get_map_value(&block, "prop:order")?
-                    != Some(SessionReadValue::Any(Any::Null))
-            {
-                return Ok(DirectConvert::Fallback);
-            }
-        }
+        };
         if !self.verify_mounted_in_clean_topology(id)? {
             return Ok(DirectConvert::Fallback);
         }
-        if current_type == Some(SessionReadValue::Any(Any::String(target_type.to_owned()))) {
+        if same_type {
             self.stop_capturing()?;
             self.advance_time(now_ms)?;
             return Ok(DirectConvert::Committed(None));
@@ -566,8 +676,8 @@ mod tests {
     use y_octo::{Any, SessionValue, StateVector, TextAttributes, TextDeltaOp, TextInsert};
 
     use super::{
-        DirectConvert, HistoryGroupId, PageCommit, PageDocSession, ResolvedSelection,
-        children_target,
+        DirectConvert, DividerInsert, HistoryGroupId, PageCommit, PageDocSession,
+        ResolvedSelection, children_target,
     };
     use crate::{
         DocError, DocResult,
@@ -799,6 +909,18 @@ mod tests {
         Ok(())
     }
 
+    fn divider_before_p1(slot: usize) -> DividerInsert<'static> {
+        DividerInsert {
+            id: "p1",
+            parent: "note",
+            index: slot,
+            strip: Some((0, 1)),
+            divider_id: "divider",
+            at: slot,
+            trailing_id: None,
+        }
+    }
+
     fn structural_markdown_divider(
         page: &mut PageDocSession,
         divider_id: &str,
@@ -1008,14 +1130,7 @@ mod tests {
         let commits = page.local_commits();
 
         assert!(matches!(
-            page.try_insert_markdown_divider_direct(
-                "p1",
-                ("note", 1),
-                1,
-                "divider",
-                10,
-                u32::MAX.into()
-            )?,
+            page.try_insert_divider_direct(&divider_before_p1(1), 10, u32::MAX.into())?,
             DirectConvert::Fallback
         ));
         assert!(page.has_clean_topology());
@@ -1124,14 +1239,7 @@ mod tests {
                 };
                 assert!(
                     matches!(
-                        page.try_insert_markdown_divider_direct(
-                            "p1",
-                            ("note", slot),
-                            1,
-                            "divider",
-                            10,
-                            limit
-                        )?,
+                        page.try_insert_divider_direct(&divider_before_p1(slot), 10, limit)?,
                         DirectConvert::Fallback
                     ),
                     "{reason}, warm={warm}"
@@ -1221,9 +1329,7 @@ mod tests {
             let can_undo = page.can_undo();
             assert!(
                 matches!(
-                    page.try_remove_prefix_and_convert_paragraph_direct(
-                        "p1", end, &kind, 2, limit
-                    )?,
+                    page.try_remove_text_and_convert_direct("p1", (0, end), &kind, 2, limit)?,
                     DirectConvert::Fallback
                 ),
                 "{reason}"
@@ -1274,6 +1380,535 @@ mod tests {
         assert_eq!(page.encode_state_vector_v1()?, state);
         assert_eq!(page.read_editable_text("p1")?.0.plain, "ello world");
         assert!(!page.has_validation_shadow());
+        Ok(())
+    }
+
+    type Edit<'a> = &'a dyn Fn(&mut PageDocSession) -> DocResult<PageCommit>;
+
+    /// Run both edits on equal pages. Compare the updates, the pages, the peers, and the history.
+    fn assert_direct_matches_structural(
+        seed: &PageDocSession,
+        label: &str,
+        direct_edit: Edit,
+        structural_edit: Edit,
+    ) -> DocResult {
+        let base = seed.encode_update_v1()?;
+        for (warm_shadow, warm_graph) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let label = format!("{label}, shadow={warm_shadow}, graph={warm_graph}");
+            let mut pages = Vec::new();
+            for client in [3, 3, 4, 5] {
+                let mut page = PageDocSession::new(seed.guid(), client)?;
+                page.apply_remote_update_v1(&base)?;
+                pages.push(page);
+            }
+            let [direct, reference, peer_a, peer_b] = pages.as_mut_slice() else {
+                unreachable!()
+            };
+            for page in [&mut *direct, &mut *reference] {
+                page.read_page_snapshot()?;
+                if warm_shadow {
+                    page.structural_edit(0, |_| Ok(()))?;
+                }
+                if warm_graph {
+                    let graph = page.take_clean_topology()?.unwrap();
+                    page.store_clean_topology(graph);
+                }
+            }
+
+            let ours = direct_edit(direct)?;
+            let theirs = structural_edit(reference)?;
+            assert_same_commit(ours.clone(), theirs.clone());
+            assert_eq!(direct.has_validation_shadow(), warm_shadow, "{label}");
+            assert!(direct.has_clean_topology() || !warm_graph, "{label}");
+            assert_eq!(direct.encode_update_v1()?, reference.encode_update_v1()?);
+            assert_eq!(direct.export_doc_json()?, reference.export_doc_json()?);
+            assert_eq!(direct.can_undo(), ours.is_some(), "{label}");
+            let snapshot = direct.read_page_snapshot()?;
+            assert_eq!(reference.read_page_snapshot()?, snapshot, "{label}");
+            for (peer, commit) in [(&mut *peer_a, &ours), (&mut *peer_b, &theirs)] {
+                if let Some(commit) = commit {
+                    peer.apply_remote_update_v1(&commit.update)?;
+                }
+                assert_eq!(peer.read_page_snapshot()?, snapshot, "{label}");
+            }
+            assert_eq!(peer_a.encode_update_v1()?, peer_b.encode_update_v1()?);
+            assert_matches_cold_read(direct)?;
+
+            for redo in [false, true, false, true] {
+                let step = |page: &mut PageDocSession| {
+                    if redo { page.redo() } else { page.undo() }
+                };
+                let commit = step(direct)?;
+                assert_eq!(commit.is_some(), ours.is_some(), "{label}, redo={redo}");
+                assert_same_commit(commit, step(reference)?);
+                assert_eq!(direct.encode_update_v1()?, reference.encode_update_v1()?);
+                let shown = direct.read_page_snapshot()?;
+                assert_eq!(shown, reference.read_page_snapshot()?, "{label}");
+                assert_eq!(shown == snapshot, redo || ours.is_none(), "{label}");
+            }
+
+            // The next edit reads the updated child graph.
+            let next = |page: &mut PageDocSession| {
+                page.structural_edit(11, |p| {
+                    let text = para(ParagraphType::Text, "next");
+                    p.add_block("next", text, Some("note"), Some(1), 11)?;
+                    Ok(())
+                })
+            };
+            assert_same_commit(next(direct)?, next(reference)?);
+            assert_eq!(direct.encode_update_v1()?, reference.encode_update_v1()?);
+            assert_matches_cold_read(direct)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn range_removal_with_conversion_matches_structural_updates_history_and_replay() -> DocResult {
+        use ListType::{Bulleted, Toggle};
+        use ParagraphType::{H2, Quote, Text};
+
+        let plain = |kind| para(kind, "");
+        let item = |kind| list(kind, "", false, None);
+        for (from, text, range, to, marked) in [
+            (plain(Text), "🦀a/h2尾", (3, 3), plain(H2), false),
+            (plain(Text), "🦀a/h2尾", (3, 3), plain(H2), true),
+            (plain(Text), "/quote tail", (0, 6), plain(Quote), false),
+            (plain(H2), "head/text", (4, 5), plain(Text), false),
+            (plain(H2), "/h2", (0, 3), plain(H2), false),
+            (plain(Text), "same", (2, 0), plain(Text), false),
+            (item(Bulleted), "a/toggle尾", (1, 7), item(Toggle), true),
+            (item(Toggle), "/bullet", (0, 7), item(Bulleted), false),
+            (item(Bulleted), "a/bullet", (1, 7), item(Bulleted), false),
+            (item(Toggle), "same", (4, 0), item(Toggle), false),
+        ] {
+            let mut seed = seeded_page()?;
+            seed.add_block("block", from, Some("note"), Some(1), 2)?;
+            seed.insert_text("block", "prop:text", 0, text, 2)?;
+            seed.add_block("child", plain(Text), Some("block"), None, 2)?;
+            if marked {
+                let bold = TextAttributes::from([("bold".into(), Any::True)]);
+                seed.format_text("block", "prop:text", 1, 3, bold, 2)?;
+            }
+            assert_direct_matches_structural(
+                &seed,
+                &format!("{text} to {to:?}"),
+                &|page| page.remove_text_and_convert_block("block", range, "fresh", to.clone(), 10),
+                &|page| {
+                    page.structural_edit(10, |page| {
+                        page.remove_text("block", "prop:text", range.0, range.1, 10)?;
+                        page.convert_block_flavour("block", "fresh", to.clone(), 10)?;
+                        Ok(())
+                    })
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn divider_after_a_block_matches_structural_updates_history_and_replay() -> DocResult {
+        for (id, text, strip, trailing) in [
+            ("p1", "🦀a/divider尾", Some((3, 8)), false),
+            ("l1", "/divider", Some((0, 8)), false),
+            ("image", "", None, false),
+            ("p1", "plain", None, false),
+            ("last", "🦀a/divider尾", Some((3, 8)), true),
+            ("last", "/divider", Some((0, 8)), true),
+            ("last", "tail", Some((2, 0)), true),
+            ("rule", "", None, true),
+        ] {
+            let mut seed = seeded_page()?;
+            let image = BlockSpec::Image {
+                source_id: "blob".into(),
+                caption: String::new(),
+                width: 10.0,
+                height: 10.0,
+                xywh: None,
+            };
+            seed.add_block("image", image, Some("note"), None, 2)?;
+            let numbered = list(ListType::Numbered, "one", false, Some(1));
+            seed.add_block("number", numbered, Some("note"), None, 2)?;
+            let last = if id == "rule" {
+                BlockSpec::Divider
+            } else {
+                para(ParagraphType::Text, "")
+            };
+            let last_id = if id == "rule" { "rule" } else { "last" };
+            seed.add_block(last_id, last, Some("note"), None, 2)?;
+            if !text.is_empty() {
+                let len = seed.read_editable_text(id)?.0.plain.encode_utf16().count() as u64;
+                if len > 0 {
+                    seed.remove_text(id, "prop:text", 0, len, 2)?;
+                }
+                seed.insert_text(id, "prop:text", 0, text, 2)?;
+            }
+            let siblings = seed.unique_children("note")?;
+            let slot = siblings.iter().position(|child| child == id).unwrap();
+            assert_eq!(slot + 1 == siblings.len(), trailing, "{id}");
+            let trailing = trailing.then_some("trailing");
+            assert_direct_matches_structural(
+                &seed,
+                &format!("{id} {text} {strip:?}"),
+                &|page| {
+                    let commit = page.insert_divider_after(
+                        id,
+                        ("note", slot),
+                        strip,
+                        "divider",
+                        trailing,
+                        10,
+                    )?;
+                    let mut expected = siblings.clone();
+                    expected.insert(slot + 1, "divider".into());
+                    expected.extend(trailing.map(str::to_owned));
+                    assert_eq!(page.unique_children("note")?, expected);
+                    Ok(commit)
+                },
+                &|page| {
+                    page.structural_edit(10, |page| {
+                        if let Some((start, len)) = strip {
+                            page.remove_text(id, "prop:text", start, len, 10)?;
+                        }
+                        let at = Some(slot as u64 + 1);
+                        page.add_block("divider", BlockSpec::Divider, Some("note"), at, 10)?;
+                        if let Some(trailing) = trailing {
+                            let text = para(ParagraphType::Text, "");
+                            let at = Some(slot as u64 + 2);
+                            page.add_block(trailing, text, Some("note"), at, 10)?;
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn clock_sum(page: &PageDocSession) -> DocResult<u64> {
+        let state = StateVector::decode_v1(page.encode_state_vector_v1()?)?;
+        Ok(state.iter().map(|(_, clock)| *clock).sum())
+    }
+
+    /// Run a direct edit that must refuse. The document, history, and child graph stay the same.
+    fn assert_refused(
+        seed: &PageDocSession,
+        label: &str,
+        prepare: &dyn Fn(&mut PageDocSession) -> DocResult,
+        attempt: &dyn Fn(&mut PageDocSession) -> DocResult<DirectConvert>,
+    ) -> DocResult {
+        for warm in [false, true] {
+            let mut page = PageDocSession::new(seed.guid(), 3)?;
+            page.apply_remote_update_v1(&seed.encode_update_v1()?)?;
+            prepare(&mut page)?;
+            if warm && let Some(graph) = page.take_clean_topology()? {
+                page.store_clean_topology(graph);
+                assert!(page.has_clean_topology(), "{label}");
+            }
+            let before = page.encode_update_v1()?;
+            let history = (page.local_commits(), page.can_undo(), page.can_redo());
+            let had_graph = page.has_clean_topology();
+            assert!(
+                matches!(attempt(&mut page)?, DirectConvert::Fallback),
+                "{label}, warm={warm}"
+            );
+            assert_eq!(page.encode_update_v1()?, before, "{label}");
+            assert_eq!(
+                (page.local_commits(), page.can_undo(), page.can_redo()),
+                history,
+                "{label}"
+            );
+            assert!(page.has_clean_topology() || !had_graph, "{label}");
+            assert!(!page.has_validation_shadow(), "{label}");
+        }
+        Ok(())
+    }
+
+    fn embed_in(page: &mut PageDocSession, id: &str) -> DocResult {
+        let insert = TextInsert::Embed(vec![Any::Integer(1)]);
+        page.apply_text_delta(
+            id,
+            "prop:text",
+            &[TextDeltaOp::Insert {
+                insert,
+                format: None,
+            }],
+            2,
+        )?;
+        Ok(())
+    }
+
+    fn mark_raw_write(page: &mut PageDocSession) -> DocResult {
+        let _ = page.inner_mut();
+        Ok(())
+    }
+
+    fn fail_remote_apply(page: &mut PageDocSession) -> DocResult {
+        assert!(page.apply_remote_update_v1(&[0xff]).is_err());
+        assert!(page.had_failed_remote_apply);
+        Ok(())
+    }
+
+    fn no_change(_: &mut PageDocSession) -> DocResult {
+        Ok(())
+    }
+
+    #[test]
+    fn range_removal_with_conversion_refuses_without_side_effects() -> DocResult {
+        type Prepare = fn(&mut PageDocSession) -> DocResult;
+        let mut seed = seeded_page()?;
+        seed.remove_text("p1", "prop:text", 0, 11, 2)?;
+        seed.insert_text("p1", "prop:text", 0, "a🦀b", 2)?;
+        for (id, kind, checked, order) in [
+            ("todo", ListType::Todo, false, None),
+            ("numbered", ListType::Numbered, false, Some(1)),
+            ("checked", ListType::Bulleted, true, None),
+            ("ordered", ListType::Bulleted, false, Some(1)),
+        ] {
+            let spec = list(kind, "item", checked, order);
+            seed.add_block(id, spec, Some("note"), None, 2)?;
+        }
+        for id in ["shared-list", "shared-para"] {
+            let spec = if id == "shared-list" {
+                list(ListType::Bulleted, "item", false, None)
+            } else {
+                para(ParagraphType::Text, "item")
+            };
+            seed.add_block(id, spec, Some("note"), None, 2)?;
+            seed.session.map_set(
+                &super::block_target(id),
+                "prop:type".into(),
+                SessionValue::Text(Vec::new()),
+            )?;
+        }
+        let h2 = para(ParagraphType::H2, "");
+        let toggle = list(ListType::Toggle, "", false, None);
+        let numbered = list(ListType::Numbered, "", false, None);
+        for (label, id, range, spec, prepare) in [
+            (
+                "embed",
+                "p1",
+                (0, 1),
+                &h2,
+                (|page| embed_in(page, "p1")) as Prepare,
+            ),
+            ("half start", "p1", (2, 1), &h2, no_change),
+            ("half end", "p1", (0, 2), &h2, no_change),
+            ("past end", "p1", (3, 9), &h2, no_change),
+            ("overflow", "p1", (1, u64::MAX), &h2, no_change),
+            ("raw write", "p1", (0, 1), &h2, mark_raw_write),
+            ("failed apply", "p1", (0, 1), &h2, fail_remote_apply),
+            (
+                "shared paragraph type",
+                "shared-para",
+                (0, 1),
+                &h2,
+                no_change,
+            ),
+            (
+                "shared list type",
+                "shared-list",
+                (0, 1),
+                &toggle,
+                no_change,
+            ),
+            ("todo", "todo", (0, 1), &toggle, no_change),
+            ("numbered", "numbered", (0, 1), &toggle, no_change),
+            ("checked", "checked", (0, 1), &toggle, no_change),
+            ("ordered", "ordered", (0, 1), &toggle, no_change),
+            ("to numbered", "l1", (0, 1), &numbered, no_change),
+            ("list to paragraph", "l1", (0, 1), &h2, no_change),
+            ("paragraph to list", "p1", (0, 1), &toggle, no_change),
+        ] {
+            assert_refused(&seed, label, &prepare, &|page| {
+                page.try_remove_text_and_convert_direct(id, range, spec, 10, u32::MAX.into())
+            })?;
+        }
+        for (id, spec) in [("p1", &h2), ("l1", &toggle)] {
+            assert_refused(&seed, "capacity", &no_change, &|page| {
+                let limit = clock_sum(page)? + 2;
+                page.try_remove_text_and_convert_direct(id, (0, 1), spec, 10, limit)
+            })?;
+            let limit = clock_sum(&seed)? + 3;
+            let mut page = PageDocSession::new(seed.guid(), 3)?;
+            page.apply_remote_update_v1(&seed.encode_update_v1()?)?;
+            assert!(matches!(
+                page.try_remove_text_and_convert_direct(id, (0, 1), spec, 10, limit)?,
+                DirectConvert::Committed(Some(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn divider_after_the_largest_slot_fails_without_side_effects() -> DocResult {
+        for strip in [None, Some((0, 1))] {
+            for trailing in [None, Some("trailing")] {
+                let mut page = seeded_page()?;
+                for (now, text) in [(1_000, "x"), (2_000, "y")] {
+                    page.stop_capturing()?;
+                    page.insert_text("p1", "prop:text", 0, text, now)?;
+                }
+                let redone = page.read_editable_text("p1")?.0.plain;
+                assert!(page.undo()?.is_some());
+                let undone = page.read_editable_text("p1")?.0.plain;
+                let before = page.encode_update_v1()?;
+                let history = (page.local_commits(), page.can_undo(), page.can_redo());
+                assert_eq!((history.1, history.2), (true, true));
+
+                let slot = ("note", usize::MAX);
+                assert!(matches!(
+                    page.insert_divider_after("p1", slot, strip, "divider", trailing, 3_000),
+                    Err(DocError::InvalidState(_))
+                ));
+                assert_eq!(page.encode_update_v1()?, before);
+                assert_eq!(
+                    (page.local_commits(), page.can_undo(), page.can_redo()),
+                    history
+                );
+                assert!(!page.has_validation_shadow());
+                assert!(page.redo()?.is_some());
+                assert_eq!(page.read_editable_text("p1")?.0.plain, redone);
+                assert!(page.undo()?.is_some());
+                assert_eq!(page.read_editable_text("p1")?.0.plain, undone);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn divider_after_a_block_refuses_without_side_effects() -> DocResult {
+        type Prepare = fn(&mut PageDocSession) -> DocResult;
+        let mut seed = seeded_page()?;
+        seed.add_block("detached", BlockSpec::Divider, None, None, 2)?;
+        let text = para(ParagraphType::Text, "a🦀b");
+        seed.add_block("last", text, Some("note"), None, 2)?;
+        let valid = || DividerInsert {
+            id: "last",
+            parent: "note",
+            index: 2,
+            strip: Some((0, 1)),
+            divider_id: "divider",
+            at: 3,
+            trailing_id: Some("trailing"),
+        };
+        let strip = |start, len| DividerInsert {
+            strip: Some((start, len)),
+            ..valid()
+        };
+        let divider = |divider_id| DividerInsert {
+            divider_id,
+            ..valid()
+        };
+        let trailing = |id| DividerInsert {
+            trailing_id: Some(id),
+            ..valid()
+        };
+        for (label, edit, prepare) in [
+            ("embed", valid(), (|page| embed_in(page, "last")) as Prepare),
+            ("half start", strip(2, 1), no_change),
+            ("half end", strip(0, 2), no_change),
+            ("past end", strip(0, 9), no_change),
+            ("overflow", strip(1, u64::MAX), no_change),
+            ("raw write", valid(), mark_raw_write),
+            ("failed apply", valid(), fail_remote_apply),
+            ("empty divider", divider(""), no_change),
+            ("divider is the block", divider("last"), no_change),
+            ("divider is the parent", divider("note"), no_change),
+            ("divider exists", divider("detached"), no_change),
+            ("empty trailing", trailing(""), no_change),
+            ("equal ids", trailing("divider"), no_change),
+            ("trailing is the block", trailing("last"), no_change),
+            ("trailing is the parent", trailing("note"), no_change),
+            ("trailing exists", trailing("detached"), no_change),
+            (
+                "trailing before the end",
+                DividerInsert {
+                    id: "p1",
+                    index: 0,
+                    at: 1,
+                    ..valid()
+                },
+                no_change,
+            ),
+            (
+                "wrong slot",
+                DividerInsert {
+                    index: 1,
+                    at: 2,
+                    trailing_id: None,
+                    ..valid()
+                },
+                no_change,
+            ),
+            (
+                "slot past the end",
+                DividerInsert {
+                    index: 9,
+                    at: 10,
+                    trailing_id: None,
+                    ..valid()
+                },
+                no_change,
+            ),
+            (
+                "wrong parent",
+                DividerInsert {
+                    parent: "root",
+                    ..valid()
+                },
+                no_change,
+            ),
+            (
+                "no text",
+                DividerInsert {
+                    id: "note",
+                    parent: "root",
+                    index: 0,
+                    at: 1,
+                    ..valid()
+                },
+                no_change,
+            ),
+        ] {
+            assert_refused(&seed, label, &prepare, &|page| {
+                page.try_insert_divider_direct(&edit, 10, u32::MAX.into())
+            })?;
+        }
+
+        // A child reference without a block must not match the ID of the empty paragraph.
+        let mut dangling = seeded_page()?;
+        dangling.session.array_insert(
+            &children_target("note"),
+            0,
+            vec![SessionValue::Any(Any::String("trailing".into()))],
+        )?;
+        let edit = DividerInsert {
+            id: "l1",
+            ..valid()
+        };
+        assert_refused(&dangling, "dangling trailing", &no_change, &|page| {
+            page.try_insert_divider_direct(&edit, 10, u32::MAX.into())
+        })?;
+
+        for (trailing_id, items) in [(None, 10), (Some("trailing"), 21)] {
+            let edit = DividerInsert {
+                trailing_id,
+                ..valid()
+            };
+            assert_refused(&seed, "capacity", &no_change, &|page| {
+                let limit = clock_sum(page)? + items - 1;
+                page.try_insert_divider_direct(&edit, 10, limit)
+            })?;
+            let mut page = PageDocSession::new(seed.guid(), 3)?;
+            page.apply_remote_update_v1(&seed.encode_update_v1()?)?;
+            let limit = clock_sum(&page)? + items;
+            assert!(matches!(
+                page.try_insert_divider_direct(&edit, 10, limit)?,
+                DirectConvert::Committed(Some(_))
+            ));
+        }
         Ok(())
     }
 
