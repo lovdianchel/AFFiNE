@@ -630,8 +630,7 @@ pub fn seed_showcase_doc() -> DocResult<DocState> {
     }
 
     let page = state.workspace.ensure_page(HOME_PAGE_ID)?;
-    let history = page.undo_stack_id();
-    page.inner_mut().clear_stack_history(history, true, true)?;
+    page.clear_undo_history()?;
 
     {
         let ref_page = state.workspace.ensure_page(REFERENCED_PAGE)?;
@@ -666,11 +665,7 @@ pub fn seed_showcase_doc() -> DocResult<DocState> {
             "Linked workspace page opened from the inline page reference chip.",
             "ref-note",
         )?;
-        let ref_history = ref_seed.page.undo_stack_id();
-        ref_seed
-            .page
-            .inner_mut()
-            .clear_stack_history(ref_history, true, true)?;
+        ref_seed.page.clear_undo_history()?;
     }
 
     // One remote collaborator selecting the first words of the intro paragraph, which
@@ -698,6 +693,34 @@ pub fn seed_showcase_doc() -> DocResult<DocState> {
     state.awareness.apply_update(&update, 0)?;
 
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeded_showcase_pages_keep_direct_paragraph_conversion() -> DocResult {
+        let mut state = seed_showcase_doc()?;
+        for (doc_id, block_id) in [
+            (HOME_PAGE_ID, "showcase-h1"),
+            ("doc:edgeless-notes", "ref-intro"),
+        ] {
+            let page = state.workspace.ensure_page(doc_id)?;
+            assert!(!page.can_undo() && !page.can_redo());
+            assert!(!page.has_validation_shadow());
+            let spec = BlockSpec::Paragraph {
+                paragraph_type: ParagraphType::H3,
+                text: String::new(),
+            };
+            assert!(
+                page.convert_markdown_block(block_id, block_id, spec, 3_000)?
+                    .is_some()
+            );
+            assert!(!page.has_validation_shadow());
+        }
+        Ok(())
+    }
 }
 
 impl PlaygroundView {

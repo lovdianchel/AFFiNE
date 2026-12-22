@@ -749,14 +749,7 @@ impl PlaygroundView {
                         )?;
                         Ok(())
                     }) {
-                        Ok(commit) => {
-                            let history = page.undo_stack_id();
-                            let clear = page
-                                .inner_mut()
-                                .clear_stack_history(history, true, true)
-                                .map_err(blocksuite_playground_doc::DocError::from);
-                            (Ok(()), commit, clear)
-                        }
+                        Ok(commit) => (Ok(()), commit, page.clear_undo_history()),
                         Err(err) => (Err(err), None, Ok(())),
                     }
                 }

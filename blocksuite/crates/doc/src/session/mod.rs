@@ -552,6 +552,23 @@ impl PageDocSession {
         Ok(true)
     }
 
+    /// Clear undo and redo history and close the current capture group.
+    pub fn clear_undo_history(&mut self) -> DocResult {
+        if self.session.tx_depth() != 0 {
+            return Err(JwstCodecError::OpenTransactionFrame.into());
+        }
+        self.session
+            .clear_stack_history(self.undo_stack_id, true, true)?;
+        self.session.stop_capturing_stack(self.undo_stack_id)?;
+        self.open_history_group = None;
+        self.last_text_deletion = None;
+        self.last_history_topology_patch = None;
+        self.history_splice_origins.get_mut().clear();
+        // Clearing history can collect deleted items without emitting a delta.
+        *self.validation_shadow.get_mut() = None;
+        Ok(())
+    }
+
     /// An open group lets the next edit with the same ID extend its undo step.
     pub fn is_history_group_open(&self, group: HistoryGroupId) -> bool {
         self.open_history_group == Some(group)
@@ -819,6 +836,199 @@ mod validation_tests {
         assert!(page.validation_shadow.get_mut().is_none());
         page.structural_edit(3, |p| insert(p, 2, "C", 3))?;
         assert_eq!(page.read_page_title()?.as_deref(), Some("ALC"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod undo_history_tests {
+    use super::{
+        DocError, DocResult, HistoryGroupId, JwstCodecError, PageDocSession, SessionTxOrigin,
+        export::{DirectHistoryOp, HistorySpliceOrigin},
+        validation_tests,
+    };
+    use crate::{
+        read::DirectTopologyPatch,
+        schema::{BlockSpec, ParagraphType},
+    };
+
+    fn paragraph(paragraph_type: ParagraphType, text: &str) -> BlockSpec {
+        BlockSpec::Paragraph {
+            paragraph_type,
+            text: text.into(),
+        }
+    }
+
+    fn page_with_deletion() -> DocResult<PageDocSession> {
+        let mut page = validation_tests::page()?;
+        page.add_block(
+            "note",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            1,
+        )?;
+        page.add_block(
+            "p",
+            paragraph(ParagraphType::Text, "abc"),
+            Some("note"),
+            None,
+            1,
+        )?;
+        page.stop_capturing()?;
+        page.remove_text("p", "prop:text", 1, 1, 2)?;
+        Ok(page)
+    }
+
+    #[test]
+    fn clear_undo_history_matches_raw_clear_through_the_next_edit_and_history() -> DocResult {
+        let run = |raw| -> DocResult<_> {
+            let mut page = page_with_deletion()?;
+            page.structural_edit(3, |p| validation_tests::insert(p, 1, "B", 3))?;
+            assert!(page.undo()?.is_some());
+            assert!(page.can_undo() && page.can_redo());
+            // The validation copy retains deleted items while the live document can collect them.
+            page.structural_edit(4, |_| Ok(()))?;
+            assert!(page.has_validation_shadow());
+            let snapshot = page.read_page_snapshot()?;
+            let state_vector = page.encode_state_vector_v1()?;
+            if raw {
+                let stack = page.undo_stack_id();
+                page.inner_mut().clear_stack_history(stack, true, true)?;
+                page.stop_capturing()?;
+            } else {
+                page.clear_undo_history()?;
+            }
+            assert!(!page.can_undo() && !page.can_redo());
+            assert_eq!(page.encode_state_vector_v1()?, state_vector);
+            assert_eq!(page.read_page_snapshot()?, snapshot);
+            let before_edit = page.encode_update_v1()?;
+            let mut steps = Vec::new();
+            let first_edit =
+                page.structural_edit(5, |p| p.insert_text("p", "prop:text", 1, "X", 5).map(drop))?;
+            let edited = page.read_page_snapshot()?;
+            steps.push((
+                first_edit.unwrap().update,
+                page.encode_update_v1()?,
+                edited.clone(),
+            ));
+            let undo = page.undo()?.unwrap();
+            assert!(!page.can_undo());
+            let restored = page.read_page_snapshot()?;
+            assert_eq!(restored, snapshot);
+            steps.push((undo.update, page.encode_update_v1()?, restored));
+            let redo = page.redo()?.unwrap();
+            let redone = page.read_page_snapshot()?;
+            assert_eq!(redone, edited);
+            steps.push((redo.update, page.encode_update_v1()?, redone));
+            Ok((before_edit, state_vector, steps))
+        };
+        assert_eq!(run(false)?, run(true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_undo_history_checks_transaction_before_resetting_history() -> DocResult {
+        let mut page = page_with_deletion()?;
+        let deletion = page.last_text_deletion.take();
+        assert!(deletion.is_some());
+        let group = HistoryGroupId::next();
+        page.structural_edit_checked(
+            3,
+            Some(group),
+            |p| validation_tests::insert(p, 1, "B", 3),
+            |_, _| Ok(()),
+        )?;
+        let graph = page.build_child_graph(true)?;
+        page.clean_topology.replace(Some(graph));
+        let patch = DirectTopologyPatch::Merge {
+            target_id: "p".into(),
+            source_parent_id: "note".into(),
+            source_slot: 1,
+            source_id: "tail".into(),
+        };
+        page.last_history_topology_patch = Some(patch.clone());
+        let origin = HistorySpliceOrigin {
+            survivor_id: "p".into(),
+            parent_id: "note".into(),
+            transient_id: "tail".into(),
+            expected_op: DirectHistoryOp::Split,
+        };
+        page.history_splice_origins
+            .get_mut()
+            .push_direct(origin.clone());
+        page.history_splice_origins
+            .get_mut()
+            .push_after_history(false, origin.clone());
+        page.last_text_deletion.clone_from(&deletion);
+        let revision = page.revision();
+        let commits = page.local_commits();
+        let bytes = page.encode_update_v1()?;
+
+        page.session.begin_tx(SessionTxOrigin::Untracked)?;
+        assert!(matches!(
+            page.clear_undo_history(),
+            Err(DocError::Codec(JwstCodecError::OpenTransactionFrame))
+        ));
+        assert_eq!(page.tx_depth(), 1);
+        assert!(page.session.commit_tx()?.is_none());
+        assert!(page.is_history_group_open(group));
+        assert_eq!(page.last_text_deletion, deletion);
+        assert_eq!(page.last_history_topology_patch.as_ref(), Some(&patch));
+        assert!(page.has_validation_shadow());
+        assert!(page.clean_topology.borrow().is_some());
+        assert!(page.can_undo());
+        assert_eq!(page.encode_update_v1()?, bytes);
+        assert_eq!(page.revision(), revision);
+        assert_eq!(page.local_commits(), commits);
+        let origins = page.history_splice_origins.get_mut();
+        assert_eq!(origins.pop_for_history(false).as_ref(), Some(&origin));
+        assert_eq!(origins.pop_for_history(true).as_ref(), Some(&origin));
+        origins.push_direct(origin.clone());
+        origins.push_after_history(false, origin);
+
+        page.clear_undo_history()?;
+        assert_eq!(page.open_history_group, None);
+        assert_eq!(page.last_text_deletion, None);
+        assert_eq!(page.last_history_topology_patch, None);
+        assert!(
+            page.history_splice_origins
+                .get_mut()
+                .pop_for_history(false)
+                .is_none()
+        );
+        assert!(
+            page.history_splice_origins
+                .get_mut()
+                .pop_for_history(true)
+                .is_none()
+        );
+        assert!(!page.has_validation_shadow());
+        assert!(page.clean_topology.borrow().is_some());
+        assert!(!page.had_raw_inner_mut && !page.had_failed_remote_apply);
+        assert!(!page.registration_order.borrow().raw_mutation);
+        assert_eq!(page.revision(), revision);
+        assert_eq!(page.local_commits(), commits);
+        assert!(
+            page.convert_markdown_block("p", "p", paragraph(ParagraphType::H1, ""), 4)?
+                .is_some()
+        );
+        assert!(!page.has_validation_shadow());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_undo_history_accepts_disabled_undo_and_preserves_write_flags() -> DocResult {
+        let mut disabled = PageDocSession::from_searchable_updates_v1("search", 1, &[])?;
+        disabled.clear_undo_history()?;
+        assert!(!disabled.can_undo() && !disabled.can_redo());
+
+        let mut page = validation_tests::page()?;
+        let _ = page.inner_mut();
+        page.had_failed_remote_apply = true;
+        page.clear_undo_history()?;
+        assert!(page.had_raw_inner_mut && page.had_failed_remote_apply);
+        assert!(page.registration_order.borrow().raw_mutation);
         Ok(())
     }
 }

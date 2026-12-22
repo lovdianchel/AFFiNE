@@ -97,8 +97,7 @@ impl PlaygroundView {
         )?;
         page.add_block(&surface, BlockSpec::Surface, Some(&root), None, now)?;
         build(page, &root, &surface)?;
-        let history = page.undo_stack_id();
-        page.inner_mut().clear_stack_history(history, true, true)?;
+        page.clear_undo_history()?;
         let update = page.encode_update_v1()?;
         self.ensure_workspace_page_and_broadcast(&summary, now)
             .map_err(directory_error)?;
