@@ -391,7 +391,7 @@ impl PageDocSession {
         }))
     }
 
-    fn try_delete_selected_blocks_direct(
+    pub(super) fn try_delete_selected_blocks_direct(
         &mut self,
         selection: &[(String, String)],
         now_ms: u64,
@@ -1132,6 +1132,155 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_leaf_delete_matches_structural_bytes_topology_and_history() -> DocResult {
+        let seed = seed_paragraphs(4, true)?;
+        let mut direct = replica(&seed, 22)?;
+        let mut structural = replica(&seed, 22)?;
+        for page in [&mut direct, &mut structural] {
+            page.insert_text("root", "prop:title", 0, "x", 10)?;
+            assert!(page.has_clean_single_parent_topology()?);
+        }
+        let state = direct.encode_state_vector_v1()?;
+        let before = direct.read_page_snapshot()?;
+        let edited = direct.delete_block_subtree("note", "p1", 10)?;
+        let expected = structural.structural_edit(10, |page| {
+            assert!(page.delete_block_subtree("note", "p1", 10)?.is_none());
+            Ok(())
+        })?;
+        assert!(!direct.has_validation_shadow());
+        assert_eq!(
+            direct.clean_topology.borrow().as_ref(),
+            Some(&direct.build_child_graph(true)?)
+        );
+        assert_same_commit(edited, expected, "delete subtree");
+        assert_eq!(
+            direct.encode_diff_v1(&state)?,
+            structural.encode_diff_v1(&state)?
+        );
+        let after = direct.read_page_snapshot_uncached()?;
+        assert!(after.block("p1").is_none());
+        for (redo, snapshot) in [(false, &before), (true, &after)] {
+            assert_eq!(direct.encode_update_v1()?, structural.encode_update_v1()?);
+            assert_eq!(
+                direct.export_doc_json()?.to_string(),
+                structural.export_doc_json()?.to_string()
+            );
+            let (a, b) = if redo {
+                (direct.redo()?, structural.redo()?)
+            } else {
+                (direct.undo()?, structural.undo()?)
+            };
+            assert_same_commit(a, b, if redo { "redo" } else { "undo" });
+            assert_eq!(&direct.read_page_snapshot()?, snapshot);
+            assert_eq!(&structural.read_page_snapshot()?, snapshot);
+        }
+        assert_eq!(direct.encode_update_v1()?, structural.encode_update_v1()?);
+        assert_eq!(
+            direct.export_doc_json()?.to_string(),
+            structural.export_doc_json()?.to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_subtree_delete_shares_the_outer_undo_step() -> DocResult {
+        let mut page = replica(&seed_paragraphs(4, false)?, 22)?;
+        let before = page.read_page_snapshot()?;
+        let commits = page.local_commits();
+        let commit = page.structural_edit(10, |page| {
+            assert!(page.delete_block_subtree("note", "p1", 10)?.is_none());
+            assert!(page.delete_block_subtree("note", "p2", 10)?.is_none());
+            Ok(())
+        })?;
+        assert!(commit.is_some());
+        assert_eq!(page.local_commits(), commits + 1);
+        assert_eq!(page.unique_children("note")?, ["p0", "p3"]);
+        assert!(page.undo()?.is_some());
+        assert_eq!(page.read_page_snapshot()?, before);
+        assert!(!page.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn subtree_delete_fallback_keeps_numbering_descendants_sharing_and_errors() -> DocResult {
+        let mut seed = seed_paragraphs(4, false)?;
+        for (id, order) in [("one", 1), ("two", 2)] {
+            seed.add_block(
+                id,
+                BlockSpec::List {
+                    list_type: ListType::Numbered,
+                    text: id.into(),
+                    checked: false,
+                    order: Some(order),
+                },
+                Some("note"),
+                None,
+                0,
+            )?;
+        }
+        seed.add_block("child", paragraph("child"), Some("p2"), None, 0)?;
+        seed.add_block(
+            "other",
+            BlockSpec::Note { xywh: None },
+            Some("root"),
+            None,
+            0,
+        )?;
+
+        for (id, raw, shared) in [
+            ("one", false, false),
+            ("p2", false, false),
+            ("p1", true, false),
+            ("p1", false, true),
+        ] {
+            let mut page = replica(&seed, 22)?;
+            if shared {
+                page.untracked_edit(|page| {
+                    page.session.array_push(
+                        &children_target("other"),
+                        vec![SessionValue::Any(Any::String("p1".into()))],
+                    )?;
+                    Ok(())
+                })?;
+                page.clear_undo_history()?;
+            }
+            if raw {
+                let _ = page.inner_mut();
+            }
+            let before = page.read_page_snapshot()?;
+            let bytes = page.encode_update_v1()?;
+            assert!(matches!(
+                page.delete_block_subtree("root", id, 10),
+                Err(DocError::InvalidState(_))
+            ));
+            assert_eq!(page.encode_update_v1()?, bytes);
+            assert!(!page.can_undo());
+            assert!(page.delete_block_subtree("note", id, 10)?.is_some());
+            assert!(page.has_validation_shadow());
+            let after = page.read_page_snapshot()?;
+            assert!(
+                !page
+                    .unique_children("note")?
+                    .iter()
+                    .any(|child| child == id)
+            );
+            assert_eq!(after.block(id).is_some(), shared);
+            if shared {
+                assert_eq!(page.unique_children("other")?, ["p1"]);
+            }
+            if id == "one" {
+                assert_eq!(page.numbered_order("two")?, Some(1));
+            }
+            if id == "p2" {
+                assert!(after.block("child").is_none());
+            }
+            assert!(page.undo()?.is_some());
+            assert_eq!(page.read_page_snapshot()?, before);
         }
         Ok(())
     }

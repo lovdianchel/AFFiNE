@@ -36,6 +36,15 @@ impl PageDocSession {
         block_id: &str,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
+        if self.session.tx_depth() == 0
+            && let Some(commit) = self.try_delete_selected_blocks_direct(
+                &[(parent_id.to_owned(), block_id.to_owned())],
+                now_ms,
+                u32::MAX.into(),
+            )?
+        {
+            return Ok(commit);
+        }
         let (index, parent_had_dups, removed) = self.with_child_graph(true, |g| {
             let index = Self::child_slot(g.graph(), parent_id, block_id)?;
             let removed = g.removed_subtree(parent_id, index as usize, block_id);

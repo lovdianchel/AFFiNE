@@ -418,7 +418,7 @@ impl PlaygroundView {
         Ok(())
     }
 
-    /// Delete the currently focused block in one undoable `structural_edit`.
+    /// Delete the currently focused block in one undo step.
     /// When deleting the last remaining block of its parent, inserts a fresh empty paragraph.
     pub(super) fn delete_current_block(
         &mut self,
@@ -454,12 +454,13 @@ impl PlaygroundView {
         } else {
             parent.children.get(slot + 1).map(|n| n.id.clone())
         };
+        drop(snapshot);
         let now = self.now_ms(cx) as u64;
         let before = self.selection_snapshot();
         let page = self.page_mut()?;
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            if let Some(ref fresh) = fallback_id {
+        let commit = if let Some(ref fresh) = fallback_id {
+            page.structural_edit(now, |page| {
                 page.add_block(
                     fresh,
                     BlockSpec::Paragraph {
@@ -470,10 +471,12 @@ impl PlaygroundView {
                     Some(0),
                     now,
                 )?;
-            }
-            page.delete_block_subtree(&parent_id, &block_id, now)?;
-            Ok(())
-        })?;
+                page.delete_block_subtree(&parent_id, &block_id, now)?;
+                Ok(())
+            })?
+        } else {
+            page.delete_block_subtree(&parent_id, &block_id, now)?
+        };
         if commit.is_some()
             && let Some(before) = before
         {
@@ -745,6 +748,112 @@ impl PlaygroundView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_delete_reuses_leaf_snapshot_and_restores_selection_in_one_undo_step() {
+        use std::sync::Arc;
+
+        use blocksuite_editor::FormFactor;
+
+        use crate::{
+            DocState, HOME_PAGE_ID, PlaygroundOptions, overlays::tests::open_with_options,
+        };
+
+        let session = open_with_options(
+            420,
+            700,
+            PlaygroundOptions {
+                form_factor: FormFactor::Phone,
+                ..PlaygroundOptions::default()
+            },
+        );
+        for leaves in [&["first", "target"][..], &["target"][..]] {
+            let mut state = DocState::new("mobile-delete", 42).unwrap();
+            state
+                .workspace
+                .create_page(HOME_PAGE_ID, "Page", 0)
+                .unwrap();
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            page.untracked_edit(|page| {
+                page.add_block(
+                    "root",
+                    BlockSpec::Page {
+                        title: "Page".into(),
+                    },
+                    None,
+                    None,
+                    0,
+                )?;
+                page.add_block(
+                    "note",
+                    BlockSpec::Note { xywh: None },
+                    Some("root"),
+                    None,
+                    0,
+                )?;
+                for &id in leaves {
+                    page.add_block(
+                        id,
+                        BlockSpec::Paragraph {
+                            paragraph_type: ParagraphType::Text,
+                            text: id.into(),
+                        },
+                        Some("note"),
+                        None,
+                        0,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            page.clear_undo_history().unwrap();
+            session.view(|view, cx| view.set_document(state, cx));
+            session.frame();
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |view, window, cx| {
+                        let caret = DocumentSelection::caret(DocPoint::new("target", 2));
+                        view.select_document_range(caret.clone(), window, cx);
+                        let before = view.page().unwrap().read_page_snapshot().unwrap();
+                        let ptr = Arc::as_ptr(&view.shared_page_snapshot().unwrap());
+                        let commits = view.page().unwrap().local_commits();
+                        assert!(!view.page().unwrap().has_validation_shadow());
+
+                        view.delete_current_block(window, cx).unwrap();
+
+                        let page = view.page().unwrap();
+                        let after = page.read_page_snapshot().unwrap();
+                        let snapshot = view.shared_page_snapshot().unwrap();
+                        assert_eq!(*snapshot, after);
+                        assert_eq!(page.local_commits(), commits + 1);
+                        assert!(after.block("target").is_none());
+                        let [remaining] = after.block("note").unwrap().children.as_slice() else {
+                            panic!("expected exactly one paragraph");
+                        };
+                        if leaves.len() > 1 {
+                            assert!(!page.has_validation_shadow());
+                            assert_eq!(Arc::as_ptr(&snapshot), ptr);
+                            assert_eq!(remaining.id, "first");
+                        } else {
+                            assert!(page.has_validation_shadow());
+                            assert_eq!(page.read_editable_text(&remaining.id).unwrap().0.plain, "");
+                        }
+                        drop(snapshot);
+                        let next = DocumentSelection::caret(DocPoint::new(&remaining.id, 0));
+                        assert_eq!(view.document_selection(), Some(&next));
+                        view.history(false, window, cx).unwrap();
+                        assert_eq!(*view.shared_page_snapshot().unwrap(), before);
+                        assert_eq!(view.document_selection(), Some(&caret));
+                        assert!(!view.page().unwrap().can_undo());
+                        view.history(true, window, cx).unwrap();
+                        assert_eq!(*view.shared_page_snapshot().unwrap(), after);
+                        assert_eq!(view.document_selection(), Some(&next));
+                    })
+                    .unwrap();
+            });
+        }
+    }
 
     #[test]
     fn picked_image_writes_the_file_size_to_the_document() {

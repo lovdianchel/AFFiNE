@@ -3,7 +3,7 @@
 //! matching BlockSuite `0.27.5` `link/configs/toolbar.ts` and `reference/configs/toolbar.ts`.
 
 use blocksuite_editor::i18n::Key;
-use blocksuite_playground_doc::schema::BlockSpec;
+use blocksuite_playground_doc::{schema::BlockSpec, session::FormatWrite};
 use ui::{ClipboardItem, Context, Window};
 use y_octo::{Any, SessionValue, TextAttributes, TextDeltaOp};
 
@@ -529,23 +529,21 @@ impl PlaygroundView {
                 let prop_key = self.editable_prop_for_block(&block_id);
                 let before = self.selection_snapshot();
                 let now = now_ms as u64;
-                if let Ok(page) = self.page_mut()
-                    && let Ok(commit) = page.structural_edit(now, |page| {
-                        for (seg_start, seg_end) in &live_spans {
-                            let seg_len = seg_end.saturating_sub(*seg_start) as u64;
-                            if seg_len > 0 {
-                                page.format_text(
-                                    &block_id,
-                                    prop_key,
-                                    *seg_start as u64,
-                                    seg_len,
-                                    TextAttributes::from([("link".to_string(), Any::Null)]),
-                                    now,
-                                )?;
-                            }
-                        }
-                        Ok(())
+                let formats: Vec<FormatWrite<'_>> = live_spans
+                    .iter()
+                    .filter(|(start, end)| end > start)
+                    .map(|&(start, end)| {
+                        (
+                            block_id.as_str(),
+                            prop_key,
+                            start as u64,
+                            (end - start) as u64,
+                            TextAttributes::from([("link".to_string(), Any::Null)]),
+                        )
                     })
+                    .collect();
+                if let Ok(page) = self.page_mut()
+                    && let Ok(commit) = page.format_text_and_props(&[], &formats, now)
                 {
                     if commit.is_some()
                         && let Some(before) = before
@@ -604,6 +602,99 @@ mod tests {
     use crate::{HOME_PAGE_ID, PlaygroundTheme, overlays::ActiveSelection, overlays::tests::open};
 
     use super::{Any, ClipboardItem, LinkPopupAction, OverlayEvent, TextAttributes};
+
+    #[test]
+    fn link_popup_unlink_reuses_snapshot_and_restores_link_and_selection_in_one_step() {
+        use std::sync::Arc;
+
+        const BLOCK: &str = "showcase-intro";
+        const URL: &str = "https://affine.pro";
+
+        let session = open(1280, 800, PlaygroundTheme::Light);
+        for bold in [false, true] {
+            let mut state = crate::seed_showcase_doc().unwrap();
+            let page = state.workspace.page_mut(HOME_PAGE_ID).unwrap();
+            let (text, _) = page.read_editable_text(BLOCK).unwrap();
+            let byte = text.plain.find("links").unwrap();
+            let start = text.plain[..byte].encode_utf16().count();
+            if bold {
+                page.format_text_untracked(
+                    BLOCK,
+                    "prop:text",
+                    (start + 1) as u64,
+                    2,
+                    TextAttributes::from([("bold".into(), Any::True)]),
+                )
+                .unwrap();
+            }
+            page.clear_undo_history().unwrap();
+            let mut expected = PageDocSession::new(HOME_PAGE_ID, 4242).unwrap();
+            expected
+                .apply_remote_update_v1(&page.encode_update_v1().unwrap())
+                .unwrap();
+            expected
+                .structural_edit(0, |page| {
+                    page.format_text(
+                        BLOCK,
+                        "prop:text",
+                        start as u64,
+                        5,
+                        TextAttributes::from([("link".into(), Any::Null)]),
+                        0,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let unlinked = expected.read_page_snapshot().unwrap();
+
+            session.view(|view, cx| view.set_document(state, cx));
+            session.frame();
+            session.overlay(OverlayEvent::SetSelection(Some(ActiveSelection::caret(
+                BLOCK,
+                start + 1,
+            ))));
+            assert!(session.settle().elements.contains_key("overlay.link_popup"));
+
+            session.app.update(|cx| {
+                session
+                    .window
+                    .update(cx, |view, window, cx| {
+                        let page = view.page().unwrap();
+                        let before = page.read_page_snapshot().unwrap();
+                        let (text, _) = page.read_editable_text(BLOCK).unwrap();
+                        assert_eq!(
+                            super::matching_link_subranges(&text, start, start + 5, URL),
+                            [(start, start + 5)]
+                        );
+                        let caret = view.document_selection().cloned();
+                        let ptr = Arc::as_ptr(&view.shared_page_snapshot().unwrap());
+                        assert!(!page.has_validation_shadow());
+
+                        view.dispatch_overlay(
+                            OverlayEvent::LinkPopupAction(LinkPopupAction::Unlink),
+                            window,
+                            cx,
+                        );
+
+                        assert!(view.overlays.link_popup().is_none());
+                        assert!(!view.page().unwrap().has_validation_shadow());
+                        let snapshot = view.shared_page_snapshot().unwrap();
+                        assert_eq!(Arc::as_ptr(&snapshot), ptr);
+                        assert_eq!(*snapshot, unlinked);
+                        drop(snapshot);
+                        assert_eq!(view.document_selection(), caret.as_ref());
+                        view.history(false, window, cx).unwrap();
+                        assert_eq!(*view.shared_page_snapshot().unwrap(), before);
+                        assert_eq!(view.document_selection(), caret.as_ref());
+                        assert!(!view.page().unwrap().can_undo());
+                        view.history(true, window, cx).unwrap();
+                        assert_eq!(*view.shared_page_snapshot().unwrap(), unlinked);
+                        assert_eq!(view.document_selection(), caret.as_ref());
+                    })
+                    .unwrap();
+            });
+        }
+    }
 
     #[test]
     fn link_popup_actions_close_after_remote_deletion_or_replacement() {
