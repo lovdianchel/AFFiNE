@@ -290,7 +290,8 @@ impl PlaygroundView {
                 deleted_subtree_ids.insert(id.clone());
             }
         }
-        let return_caret_id = self.block_selection_return_caret.take();
+        let return_caret_id = (self.block_selection_return_caret.take())
+            .filter(|id| !deleted_subtree_ids.contains(id) && snapshot.block(id).is_some());
         let keep_kb = std::mem::take(&mut self.keep_keyboard_on_block_selection);
         let prev_editable_before_deleted = self.flow_layout().and_then(|layout| {
             let first_deleted_idx = layout
@@ -325,35 +326,24 @@ impl PlaygroundView {
         });
         let fallback_id = self.fresh_block_id();
         let now = self.now_ms(cx) as u64;
+        let fallback = (fallback_slot.as_ref())
+            .filter(|_| remaining_editable.is_none())
+            .map(|(parent_id, slot)| (fallback_id.as_str(), parent_id.as_str(), *slot));
         let page = self.page_mut()?;
-        page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            for (parent_id, id) in &top_selected {
-                let _ = page.delete_block_subtree(parent_id, id, now);
-            }
-            if remaining_editable.is_none()
-                && let Some((parent_id, slot)) = &fallback_slot
-            {
-                page.add_block(&fallback_id, paragraph(), Some(parent_id), Some(*slot), now)?;
-            }
-            Ok(())
-        })?;
+        let commit = page.delete_selected_blocks(&top_selected, fallback, now)?;
         self.clear_block_selection_fields();
-        self.editor.selection = if remaining_editable.is_none() && fallback_slot.is_some() {
+        self.editor.selection = if fallback.is_some() {
             Some(DocumentSelection::caret(DocPoint::new(fallback_id, 0)))
         } else if keep_kb {
-            if let Some(ret_id) = return_caret_id
-                .filter(|id| !deleted_subtree_ids.contains(id) && snapshot.block(id).is_some())
-            {
-                Some(DocumentSelection::caret(DocPoint::new(ret_id, 0)))
-            } else {
-                prev_editable_before_deleted
-                    .map(|(id, offset)| DocumentSelection::caret(DocPoint::new(id, offset)))
-            }
+            (return_caret_id.map(|id| (id, 0)))
+                .or(prev_editable_before_deleted)
+                .map(|(id, offset)| DocumentSelection::caret(DocPoint::new(id, offset)))
         } else {
             None
         };
         self.editor.last_typing = None;
+        // The snapshot cache updates its page in place only while no other holder shares it.
+        drop(snapshot);
         self.did_edit(commit, None, w, cx);
         if self.editor.selection.is_some() {
             self.reset_caret_blink(cx);
@@ -1274,6 +1264,39 @@ mod tests {
                 let steps = if touch { &[][..] } else { &steps[..] };
                 run_steps(doc, selection.clone(), steps, check);
             }
+        }
+    }
+
+    #[test]
+    fn block_selection_delete_updates_the_snapshot_in_place_without_a_validation_copy() {
+        let ids: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+        let rows: Vec<_> = (ids.iter())
+            .map(|id| (id.as_str(), None, para(ParagraphType::Text, "Body")))
+            .collect();
+        for selected in [5..6, 3..9] {
+            // A copy from a peer has no raw session access and no validation copy.
+            let source = page_doc(&rows);
+            let mut doc = DocState::new(HOME_PAGE_ID, 18).unwrap();
+            doc.workspace.create_page(HOME_PAGE_ID, "Doc", 1).unwrap();
+            let update = (source.workspace.page(HOME_PAGE_ID).unwrap())
+                .encode_update_v1()
+                .unwrap();
+            let page = doc.workspace.ensure_page(HOME_PAGE_ID).unwrap();
+            page.apply_remote_update_v1(&update).unwrap();
+            run_steps(doc, caret("p0", 0), &[], |v, w, cx| {
+                v.editor.block_selection = ids[selected.clone()].to_vec();
+                let before = v.snapshot.as_ref().map(std::sync::Arc::as_ptr);
+                v.editor_key_down(&key_down("backspace", Modifiers::default()), w, cx);
+                assert!(!v.page_mut().unwrap().has_validation_shadow());
+                let after = v.snapshot.as_ref().map(std::sync::Arc::as_ptr);
+                assert_eq!(after, before, "{selected:?}");
+                let left: Vec<_> = outline(v).into_iter().map(|(id, ..)| id).collect();
+                let kept: Vec<_> = (ids.iter().enumerate())
+                    .filter(|(i, _)| !selected.contains(i))
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                assert_eq!(left, kept);
+            });
         }
     }
 

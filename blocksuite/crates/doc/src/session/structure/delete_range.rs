@@ -2,7 +2,11 @@ use std::collections::{BTreeSet, HashSet};
 
 use y_octo::{Any, SessionReadValue, StateVector, TextDeltaOp, TextInsert, TypeTarget};
 
-use crate::{DocError, DocResult, read::DirectTopologyHint};
+use crate::{
+    DocError, DocResult,
+    read::DirectTopologyHint,
+    schema::{BlockSpec, ParagraphType},
+};
 
 use super::{
     ChildGraph, PageCommit, PageDocSession, TxChildGraph, child_values, children_target,
@@ -16,6 +20,17 @@ struct DirectDeleteRange {
     start_text: TypeTarget,
     delta: Vec<TextDeltaOp>,
 }
+
+/// Consecutive leaf blocks of one parent, in slot order.
+struct SelectedLeaves {
+    parent_id: String,
+    parent_children: TypeTarget,
+    first_slot: usize,
+    removed: Vec<String>,
+}
+
+/// The most blocks to check one by one. Each slot read can walk the child array from its start.
+const MAX_SLOT_READS: usize = 4;
 
 impl PageDocSession {
     fn is_mounted_on_page<'a>(&self, graph: &'a TxChildGraph, mut id: &'a str) -> bool {
@@ -266,6 +281,194 @@ impl PageDocSession {
         Ok(Some(commit))
     }
 
+    /// Check the selection against the document. Reads only.
+    fn selected_leaves(
+        &self,
+        graph: &TxChildGraph,
+        selection: &[(String, String)],
+        item_limit: u64,
+    ) -> DocResult<Option<SelectedLeaves>> {
+        let Some((parent_id, anchor_id)) = selection.first() else {
+            return Ok(None);
+        };
+        let ids: HashSet<&str> = selection.iter().map(|(_, id)| id.as_str()).collect();
+        let Some(siblings) = graph.children(parent_id) else {
+            return Ok(None);
+        };
+        let Some(anchor_slot) = siblings.iter().position(|id| id == anchor_id) else {
+            return Ok(None);
+        };
+        let before = siblings[..anchor_slot]
+            .iter()
+            .rev()
+            .take_while(|id| ids.contains(id.as_str()))
+            .count();
+        let first_slot = anchor_slot - before;
+        let slots = first_slot..first_slot + selection.len();
+        let Some(removed) = siblings.get(slots.clone()) else {
+            return Ok(None);
+        };
+        // The graph lists each child once, so equal counts make the slots consecutive.
+        if ids.len() != selection.len()
+            || selection.iter().any(|(parent, _)| parent != parent_id)
+            || !removed.iter().all(|id| ids.contains(id.as_str()))
+        {
+            return Ok(None);
+        }
+        for id in removed {
+            if graph.children(id) != Some(&[])
+                || !matches!(
+                    self.session.get_map_value(&self.blocks_target, id)?,
+                    Some(SessionReadValue::Map(_))
+                )
+                || self.block_flavour(id)? == "affine:page"
+                || self.numbered_order(id)?.is_some()
+            {
+                return Ok(None);
+            }
+        }
+
+        let Some(SessionReadValue::Map(parent_map)) =
+            self.session.get_map_value(&self.blocks_target, parent_id)?
+        else {
+            return Ok(None);
+        };
+        let Some(SessionReadValue::Array(array)) = self
+            .session
+            .get_map_value(&TypeTarget::Identity(parent_map), "sys:children")?
+        else {
+            return Ok(None);
+        };
+        let parent_children = TypeTarget::Identity(array);
+        let holds = |slot: usize| -> DocResult<bool> {
+            Ok(matches!(
+                self.session.read_array_at(&parent_children, slot as u64)?,
+                Some(SessionReadValue::Any(Any::String(id))) if siblings.get(slot) == Some(&id)
+            ))
+        };
+        if removed.len() > MAX_SLOT_READS {
+            let (children, had_dups, irregular) = self.scan_children(parent_id)?;
+            if had_dups
+                || irregular
+                || children.len() != siblings.len()
+                || children.iter().any(String::is_empty)
+                || children.get(slots.clone()) != Some(removed)
+            {
+                return Ok(None);
+            }
+        } else {
+            for slot in slots.clone() {
+                if !holds(slot)? {
+                    return Ok(None);
+                }
+            }
+        }
+        // One string item can take more than one slot. The tail shows such a shift.
+        let len = siblings.len();
+        if !holds(len - 1)?
+            || self
+                .session
+                .read_array_at(&parent_children, len as u64)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+
+        // The array removal can split two items. The map removals add none.
+        let state = StateVector::decode_v1(self.encode_state_vector_v1()?)?;
+        if !state
+            .iter()
+            .try_fold(2_u64, |sum, (_, clock)| sum.checked_add(*clock))
+            .is_some_and(|items| items <= item_limit)
+        {
+            return Ok(None);
+        }
+        Ok(Some(SelectedLeaves {
+            parent_id: parent_id.clone(),
+            parent_children,
+            first_slot,
+            removed: removed.to_vec(),
+        }))
+    }
+
+    fn try_delete_selected_blocks_direct(
+        &mut self,
+        selection: &[(String, String)],
+        now_ms: u64,
+        item_limit: u64,
+    ) -> DocResult<Option<PageCommit>> {
+        if selection.is_empty()
+            || self.session.tx_depth() != 0
+            || self.session.client_required()
+            || self.had_raw_inner_mut
+            || self.had_failed_remote_apply
+        {
+            return Ok(None);
+        }
+        let Ok(Some(mut graph)) = self.take_clean_topology() else {
+            return Ok(None);
+        };
+        // The structural edit skips a block that it cannot remove, so a read error also
+        // leaves the selection to it.
+        let Ok(Some(leaves)) = self.selected_leaves(&graph, selection, item_limit) else {
+            self.store_clean_topology(graph);
+            return Ok(None);
+        };
+        let SelectedLeaves {
+            parent_id,
+            parent_children,
+            first_slot,
+            removed,
+        } = leaves;
+        let hint = DirectTopologyHint::DeleteRange {
+            parent_id: parent_id.clone(),
+            edited_id: None,
+            removed_ids: removed.clone(),
+        };
+        let commit = self.run_direct_undo_step(now_ms, Some(hint), |session, blocks_target| {
+            session.array_remove(&parent_children, first_slot as u64, removed.len() as u64)?;
+            for id in &removed {
+                session.map_remove(blocks_target, id)?;
+            }
+            Ok(())
+        })?;
+        if commit.is_some() && graph.remove_contiguous_leaves(&parent_id, first_slot, &removed) {
+            self.store_clean_topology(graph);
+        }
+        Ok(Some(commit))
+    }
+
+    /// Delete the `(parent, block)` pairs of a block selection with their subtrees in one undo
+    /// step. No pair is under another one. `fallback_insert` is the `(id, parent, slot)` of an
+    /// empty paragraph to add in the same step.
+    pub fn delete_selected_blocks(
+        &mut self,
+        top_selected: &[(String, String)],
+        fallback_insert: Option<(&str, &str, u64)>,
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        if fallback_insert.is_none()
+            && let Some(commit) =
+                self.try_delete_selected_blocks_direct(top_selected, now_ms, u32::MAX.into())?
+        {
+            return Ok(commit);
+        }
+        self.stop_capturing()?;
+        self.structural_edit(now_ms, |page| {
+            for (parent_id, id) in top_selected {
+                let _ = page.delete_block_subtree(parent_id, id, now_ms);
+            }
+            if let Some((id, parent_id, slot)) = fallback_insert {
+                let paragraph = BlockSpec::Paragraph {
+                    paragraph_type: ParagraphType::Text,
+                    text: String::new(),
+                };
+                page.add_block(id, paragraph, Some(parent_id), Some(slot), now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Endpoints are in document order. The caller supplies the intervening blocks in
     /// page-content pre-order, including collapsed descendants, and the roots of surviving subtrees.
     pub fn delete_cross_block_range(
@@ -425,7 +628,7 @@ impl PageDocSession {
 mod tests {
     use y_octo::{SessionTxOrigin, SessionValue, TextAttributes};
 
-    use crate::schema::{BlockSpec, ParagraphType};
+    use crate::schema::ListType;
 
     use super::*;
 
@@ -808,6 +1011,343 @@ mod tests {
         gap_page.delete_cross_block_range(("p1", 2), ("p3", 2), &[], &[], 10)?;
         assert!(gap_page.has_validation_shadow());
 
+        Ok(())
+    }
+
+    type Selection = Vec<(String, String)>;
+
+    fn in_note(ids: &[&str]) -> Selection {
+        ids.iter()
+            .map(|id| ("note".to_owned(), (*id).to_owned()))
+            .collect()
+    }
+
+    fn delete_structurally(
+        page: &mut PageDocSession,
+        selection: &[(String, String)],
+        now_ms: u64,
+    ) -> DocResult<PageCommit> {
+        page.stop_capturing()?;
+        page.structural_edit(now_ms, |page| {
+            for (parent_id, id) in selection {
+                let _ = page.delete_block_subtree(parent_id, id, now_ms);
+            }
+            Ok(())
+        })
+    }
+
+    fn assert_same_commit(mut a: PageCommit, mut b: PageCommit, label: &str) {
+        for commit in [&mut a, &mut b].into_iter().flatten() {
+            commit
+                .changed
+                .sort_by_cached_key(|change| format!("{:?}", change.identity));
+            for change in &mut commit.changed {
+                change.keys.sort();
+            }
+        }
+        assert_eq!(a, b, "{label}");
+    }
+
+    /// The note holds `p0..p3`, `div`, `p4..p8`, and `img`.
+    fn seed_mixed(packed: bool) -> DocResult<PageDocSession> {
+        let mut writer = seed_paragraphs(9, packed)?;
+        writer.add_block("div", BlockSpec::Divider, Some("note"), Some(4), 3)?;
+        let image = BlockSpec::Image {
+            source_id: "blob".into(),
+            caption: String::new(),
+            width: 10.0,
+            height: 10.0,
+            xywh: None,
+        };
+        writer.add_block("img", image, Some("note"), None, 3)?;
+        Ok(writer)
+    }
+
+    #[test]
+    fn direct_selection_delete_matches_structural_updates_history_and_remote_replay() -> DocResult {
+        let selections: [&[&str]; 9] = [
+            &["p0"],
+            &["p6"],
+            &["div"],
+            &["img"],
+            &["p2", "p1"],
+            &["p0", "p1", "p2", "p3", "div"],
+            &["p2", "p3", "div", "p4", "p5"],
+            &["p5", "p4", "div", "p3", "p2"],
+            &["img", "p8", "p7", "p6", "p5"],
+        ];
+        for packed in [false, true] {
+            let writer = seed_mixed(packed)?;
+            for (ids, warm) in selections
+                .iter()
+                .flat_map(|ids| [(ids, false), (ids, true)])
+            {
+                let label = format!("{ids:?} packed={packed} warm={warm}");
+                let selection = in_note(ids);
+                let mut direct = replica(&writer, 22)?;
+                let mut slow = replica(&writer, 22)?;
+                let mut peers = [replica(&writer, 33)?, replica(&writer, 33)?];
+                let mut typed = Vec::new();
+                for page in [&mut direct, &mut slow] {
+                    if warm {
+                        page.structural_edit(1, |_| Ok(()))?;
+                    }
+                    page.read_page_snapshot()?;
+                    typed.push(page.insert_text("root", "prop:title", 0, "x", 10)?.unwrap());
+                }
+                let before = direct.read_page_snapshot()?;
+
+                let a = direct.delete_selected_blocks(&selection, None, 10)?;
+                let b = delete_structurally(&mut slow, &selection, 10)?;
+                assert_eq!(direct.has_validation_shadow(), warm, "{label}");
+                assert_eq!(
+                    direct.clean_topology.borrow().as_ref(),
+                    Some(&direct.build_child_graph(true)?),
+                    "{label}"
+                );
+                for ((peer, typed), commit) in peers.iter_mut().zip(&typed).zip([&a, &b]) {
+                    peer.apply_remote_update_v1(&typed.update)?;
+                    peer.apply_remote_update_v1(&commit.as_ref().unwrap().update)?;
+                }
+                assert_same_commit(a, b, &label);
+                assert_eq!(
+                    peers[0].encode_update_v1()?,
+                    peers[1].encode_update_v1()?,
+                    "{label}"
+                );
+                let after = direct.read_page_snapshot_uncached()?;
+                assert!(ids.iter().all(|id| after.block(id).is_none()), "{label}");
+                for page in [&direct, &slow, &peers[0]] {
+                    assert_eq!(page.read_page_snapshot()?, after, "{label}");
+                }
+
+                // The delete is one undo step, apart from the title input at the same time.
+                for (redo, expected) in [(false, &before), (true, &after), (false, &before)] {
+                    for (page, peer) in [&mut direct, &mut slow].into_iter().zip(&mut peers) {
+                        let commit = if redo { page.redo()? } else { page.undo()? }.unwrap();
+                        peer.apply_remote_update_v1(&commit.update)?;
+                        assert_eq!(&page.read_page_snapshot()?, expected, "{label}");
+                        assert_eq!(&page.read_page_snapshot_uncached()?, expected, "{label}");
+                        assert_eq!(&peer.read_page_snapshot()?, expected, "{label}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append the text item `aa` to the note, as a peer without array items for strings can.
+    /// It takes two slots and reads as one child.
+    fn append_two_unit_string_child(page: &mut PageDocSession) -> DocResult {
+        page.add_block("aa", paragraph("wide"), None, None, 1)?;
+        page.add_block("last", paragraph("last"), Some("note"), None, 1)?;
+        let state = StateVector::decode_v1(page.encode_state_vector_v1()?)?;
+        // The insert of `last` in the child array is the newest item of this client.
+        let mut clock = state.get(&page.client_id()) - 1;
+        let mut update = vec![1, 1, 99, 0, 0x84, page.client_id() as u8];
+        while clock > 0x7f {
+            update.push(clock as u8 | 0x80);
+            clock >>= 7;
+        }
+        update.push(clock as u8);
+        update.extend([2, b'a', b'a', 0]);
+        page.apply_remote_update_v1(&update)?;
+        assert_eq!(
+            page.unique_children("note")?
+                .last_chunk::<2>()
+                .map(|ids| ids.each_ref().map(String::as_str)),
+            Some(["last", "aa"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_selection_delete_refuses_without_a_write_and_falls_back_to_the_structural_edit()
+    -> DocResult {
+        type Prepare = fn(&mut PageDocSession) -> DocResult;
+        let five = ["p1", "p2", "p3", "p4", "p5"];
+        let cases: Vec<(&str, Selection, Prepare)> = vec![
+            ("gap", in_note(&["p1", "p3"]), |_| Ok(())),
+            ("repeated id", in_note(&["p1", "p1"]), |_| Ok(())),
+            ("repeated id and gap", in_note(&["p1", "p3", "p1"]), |_| {
+                Ok(())
+            }),
+            ("missing id", in_note(&["p1", "ghost"]), |_| Ok(())),
+            ("wrong parent", vec![("root".into(), "p1".into())], |_| {
+                Ok(())
+            }),
+            ("empty selection", Vec::new(), |_| Ok(())),
+            (
+                "two parents",
+                vec![("note".into(), "p7".into()), ("other".into(), "q".into())],
+                |page| {
+                    let note = BlockSpec::Note { xywh: None };
+                    page.add_block("other", note, Some("root"), None, 1)?;
+                    page.add_block("q", paragraph("q"), Some("other"), None, 1)?;
+                    Ok(())
+                },
+            ),
+            ("child", in_note(&["p1"]), |page| {
+                page.add_block("child", paragraph("c"), Some("p1"), None, 1)?;
+                Ok(())
+            }),
+            ("numbered", in_note(&["p1", "numbered"]), |page| {
+                let list = BlockSpec::List {
+                    list_type: ListType::Numbered,
+                    text: "one".into(),
+                    checked: false,
+                    order: Some(1),
+                };
+                page.add_block("numbered", list, Some("note"), Some(2), 1)?;
+                Ok(())
+            }),
+            ("shared child", in_note(&["p1"]), |page| {
+                let note = BlockSpec::Note { xywh: None };
+                page.add_block("other", note, Some("root"), None, 1)?;
+                page.untracked_edit(|page| {
+                    let child = SessionValue::Any(Any::String("p1".into()));
+                    page.session
+                        .array_push(&children_target("other"), vec![child])?;
+                    Ok(())
+                })?;
+                Ok(())
+            }),
+            (
+                "wide string",
+                in_note(&["p1"]),
+                append_two_unit_string_child,
+            ),
+            (
+                "wide string and many blocks",
+                in_note(&five),
+                append_two_unit_string_child,
+            ),
+            ("raw access", in_note(&["p1"]), |page| {
+                let _ = page.inner_mut();
+                Ok(())
+            }),
+            ("failed remote update", in_note(&["p1"]), |page| {
+                assert!(page.apply_remote_update_v1(&[0xff, 0xff, 0xff]).is_err());
+                Ok(())
+            }),
+        ];
+        let writer = seed_paragraphs(8, false)?;
+        for (name, selection, prepare) in cases {
+            for warm_topology in [false, true] {
+                let mut page = replica(&writer, 22)?;
+                prepare(&mut page)?;
+                page.session
+                    .clear_stack_history(page.undo_stack_id, true, true)?;
+                let clean = page.build_child_graph(true)?.is_clean_single_parent();
+                if warm_topology {
+                    assert_eq!(page.has_clean_single_parent_topology()?, clean, "{name}");
+                } else {
+                    page.clear_clean_topology();
+                }
+                let mut slow = replica(&page, 44)?;
+                let mut peer = replica(&page, 44)?;
+                let bytes = page.encode_update_v1()?;
+                let commits = page.local_commits();
+                assert!(
+                    page.try_delete_selected_blocks_direct(&selection, 10, u32::MAX.into())?
+                        .is_none(),
+                    "{name}"
+                );
+                assert_eq!(page.encode_update_v1()?, bytes, "{name}");
+                assert_eq!(page.local_commits(), commits, "{name}");
+                assert!(!page.can_undo(), "{name}");
+                if warm_topology && clean {
+                    assert!(page.has_clean_topology(), "{name}");
+                }
+
+                delete_structurally(&mut slow, &selection, 10)?;
+                if let Some(commit) = page.delete_selected_blocks(&selection, None, 10)? {
+                    peer.apply_remote_update_v1(&commit.update)?;
+                }
+                let expected = slow.read_page_snapshot()?;
+                assert_eq!(page.read_page_snapshot()?, expected, "{name}");
+                assert_eq!(peer.read_page_snapshot()?, expected, "{name}");
+                if name == "shared child" {
+                    assert!(expected.block("p1").is_some());
+                    assert_eq!(page.unique_children("other")?, ["p1"]);
+                    assert!(!page.unique_children("note")?.contains(&"p1".to_owned()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_delete_with_a_fallback_paragraph_is_one_structural_undo_step() -> DocResult {
+        let mut page = replica(&seed_paragraphs(2, false)?, 22)?;
+        let before = page.read_page_snapshot()?;
+        page.delete_selected_blocks(&in_note(&["p0", "p1"]), Some(("new", "note", 0)), 10)?
+            .unwrap();
+        assert!(page.has_validation_shadow());
+        assert_eq!(page.unique_children("note")?, ["new"]);
+        assert_eq!(page.read_editable_text("new")?.0.plain, "");
+        page.undo()?.unwrap();
+        assert_eq!(page.read_page_snapshot()?, before);
+        assert!(!page.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_selection_delete_fits_at_the_exact_item_limit_and_refuses_one_below() -> DocResult {
+        let selection = in_note(&["p1", "p2"]);
+        let mut page = replica(&seed_paragraphs(8, true)?, 22)?;
+        assert!(page.has_clean_single_parent_topology()?);
+        let before = page.encode_update_v1()?;
+        let state = StateVector::decode_v1(page.encode_state_vector_v1()?)?;
+        let limit = state.iter().map(|(_, clock)| *clock).sum::<u64>() + 2;
+        assert!(
+            page.try_delete_selected_blocks_direct(&selection, 10, limit - 1)?
+                .is_none()
+        );
+        assert_eq!(page.encode_update_v1()?, before);
+        assert!(page.has_clean_topology());
+        assert!(
+            page.try_delete_selected_blocks_direct(&selection, 10, limit)?
+                .flatten()
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_selection_delete_updates_an_unshared_snapshot_in_place_and_keeps_topology()
+    -> DocResult {
+        let writer = seed_paragraphs(60, true)?;
+        for (first, count) in [(1, 1), (30, 1), (59, 1), (5, 50)] {
+            for shared in [false, true] {
+                let label = format!("first={first} count={count} shared={shared}");
+                let mut page = replica(&writer, 22)?;
+                let snapshot = page.read_page_snapshot_arc()?;
+                let old = std::sync::Arc::as_ptr(&snapshot);
+                let held = shared.then(|| snapshot.clone());
+                drop(snapshot);
+                let selection: Selection = (first..first + count)
+                    .map(|i| ("note".to_owned(), format!("p{i}")))
+                    .collect();
+                page.delete_selected_blocks(&selection, None, 10)?.unwrap();
+                assert!(!page.has_validation_shadow(), "{label}");
+                assert!(page.has_clean_topology(), "{label}");
+                let new = page.read_page_snapshot_arc()?;
+                assert_eq!(std::sync::Arc::as_ptr(&new) == old, !shared, "{label}");
+                assert_eq!(*new, page.read_page_snapshot_uncached()?, "{label}");
+                drop((held, new));
+
+                // The next delete starts from the kept topology.
+                page.delete_selected_blocks(&in_note(&["p0"]), None, 11)?
+                    .unwrap();
+                assert!(!page.has_validation_shadow(), "{label}");
+                assert_eq!(
+                    page.read_page_snapshot()?,
+                    page.read_page_snapshot_uncached()?,
+                    "{label}"
+                );
+            }
+        }
         Ok(())
     }
 }
