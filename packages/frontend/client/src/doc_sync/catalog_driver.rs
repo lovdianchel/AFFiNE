@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use affine_store::{DocAddress, PeerFailureReason, PeerOperation, PeerSyncState};
 use blocksuite_playground_doc::crdt_v1::{
-    DEFAULT_REMOTE_INTEGRATION_MAX_STEPS, validate_crdt_snapshot_v1_with_budget,
+    DEFAULT_REMOTE_INTEGRATION_MAX_STEPS, validate_and_extract_image_blob_keys_v1_with_budget,
 };
 
 use super::{
@@ -46,6 +46,7 @@ impl WorkspaceSession {
         if !self.doc_sync.catalog.confirm(write) {
             return;
         }
+        self.commit_cold_doc_image_blob_refs(&write.doc_id);
         #[cfg(not(target_family = "wasm"))]
         self.seed_disk_baseline_docs([write.doc_id.clone()]);
         let id = write.doc_id.as_str();
@@ -61,6 +62,7 @@ impl WorkspaceSession {
     /// Discard the write from an aborted transaction and arrange a new pull.
     pub fn abort_cold_doc_persisted(&mut self, write: &CatalogDocWrite, now_ms: i64) {
         if self.doc_sync.catalog.remove_write(write) {
+            self.discard_cold_doc_image_blob_refs(&write.doc_id);
             self.doc_sync.catalog.retry(&write.doc_id, now_ms, None);
         }
     }
@@ -68,6 +70,7 @@ impl WorkspaceSession {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn discard_deleted_catalog_write(&mut self, id: &str) {
         self.doc_sync.catalog.forget_deleted(id);
+        self.remove_doc_image_blob_refs(id);
     }
 
     /// Invalidate these receipts in the same scoped store that supplied them.
@@ -336,7 +339,57 @@ impl WorkspaceSession {
         }
     }
 
+    pub(crate) fn is_doc_permission_revoked(&self, id: &str) -> bool {
+        self.doc_sync.catalog.permission_blocked.contains(id)
+            || self.doc_sync.catalog.invalidation().documents.contains(id)
+    }
+
+    pub(crate) fn has_active_foreground_catalog_pull(&self) -> bool {
+        let catalog = &self.doc_sync.catalog;
+        if !catalog.foreground.is_empty() {
+            return true;
+        }
+        if catalog.loads.iter().any(|(id, owner)| {
+            matches!(owner, LoadOwner::Foreground { .. } | LoadOwner::Promoted)
+                || id == self.space_id()
+                || parse_table_doc_id(id, &self.user_id).is_some()
+        }) {
+            return true;
+        }
+        // Also gate on DocSyncCoordinator P0 root/tables/open_docs initial or in-flight remote
+        // loads (covers Web where `catalog.enabled == false` as well as Native).
+        if !self.doc_sync.has_any_loading_or_in_flight() {
+            return false;
+        }
+        let is_p0_loading = |doc_id: &str| {
+            self.doc_sync.is_loading(doc_id) || self.doc_sync.is_load_in_flight(doc_id)
+        };
+        if is_p0_loading(self.space_id()) {
+            return true;
+        }
+        for table in affine_store::workspace_db::WORKSPACE_DB_TABLE_NAMES {
+            let mut table_id =
+                String::with_capacity(4 + self.space_id().len() + table.as_str().len());
+            table_id.push_str("db$");
+            table_id.push_str(self.space_id());
+            table_id.push('$');
+            table_id.push_str(table.as_str());
+            if is_p0_loading(&table_id) {
+                return true;
+            }
+        }
+        let mut fav_id = String::with_capacity(18 + self.user_id.len());
+        fav_id.push_str("userdata$");
+        fav_id.push_str(&self.user_id);
+        fav_id.push_str("$favorite");
+        if is_p0_loading(&fav_id) {
+            return true;
+        }
+        self.open_docs.keys().any(|id| is_p0_loading(id))
+    }
+
     pub(crate) fn catalog_end_connection(&mut self, revoked: Option<bool>) {
+        self.clear_pending_cold_doc_image_blob_refs();
         if !self.doc_sync.catalog.enabled {
             return;
         }
@@ -348,6 +401,7 @@ impl WorkspaceSession {
     }
 
     pub(super) fn catalog_revoke_document(&mut self, id: &str) {
+        self.remove_doc_image_blob_refs(id);
         if !self.doc_sync.catalog.enabled {
             return;
         }
@@ -424,15 +478,19 @@ impl WorkspaceSession {
             return true;
         }
         if let Some((update, timestamp_ms)) = response {
-            if is_non_empty_update(update)
-                && update.len() <= MAX_COLD_UPDATE_BYTES
-                && validate_crdt_snapshot_v1_with_budget(
+            if is_non_empty_update(update) && update.len() <= MAX_COLD_UPDATE_BYTES {
+                match validate_and_extract_image_blob_keys_v1_with_budget(
                     update,
                     DEFAULT_REMOTE_INTEGRATION_MAX_STEPS,
-                )
-                .is_ok()
-            {
-                catalog.queue_write(id, timestamp_ms, update, false);
+                ) {
+                    Ok(image_keys) => {
+                        catalog.queue_write(id, timestamp_ms, update, false);
+                        self.stage_cold_doc_image_blob_refs(id, image_keys);
+                    }
+                    Err(_) => {
+                        catalog.fail(id);
+                    }
+                }
             } else {
                 catalog.fail(id);
             }

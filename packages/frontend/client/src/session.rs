@@ -160,6 +160,8 @@ pub struct WorkspaceSession {
     /// Blobs that this device read from its store or the server, apart from its own `blobs`.
     #[cfg(feature = "cloud-sync")]
     pub(crate) fetched_blobs: crate::space_sync::FetchedBlobs,
+    #[cfg(feature = "cloud-sync")]
+    pub(crate) blob_prefetch: crate::space_sync::BlobPrefetchRuntime,
     pub(crate) pending_persist_updates: Vec<(PendingDocUpdate, RowStamp)>,
     pub(crate) pending_deleted_docs: Vec<String>,
     pub(crate) doc_sync: DocSyncCoordinator,
@@ -268,6 +270,8 @@ impl WorkspaceSession {
             unpersisted_blobs: Default::default(),
             #[cfg(feature = "cloud-sync")]
             fetched_blobs: Default::default(),
+            #[cfg(feature = "cloud-sync")]
+            blob_prefetch: Default::default(),
             pending_persist_updates: Vec::new(),
             pending_deleted_docs: Vec::new(),
             doc_sync: DocSyncCoordinator::new(),

@@ -189,6 +189,7 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeDestroyHost(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     if let Some(mut host) = map.remove(&handle) {
+        affine_mobile::workspace_bridge::end_mobile_network_host_epoch(host.network_host_epoch);
         host.sqlite.close_all();
     }
 }

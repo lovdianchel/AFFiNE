@@ -23,9 +23,9 @@ use std::{
 use affine_store::{AccountScope, DocRoute, blob::matches_blob_sha256};
 
 use super::blob_queue_pass::{
-    BlobDocuments, BlobWork, DEFAULT_UNKNOWN_DOWNLOAD_BYTES, Fetched, Ports, RunningPass,
-    TransferResult, VisibleCache, backoff_ms, mark_failed_if_exhausted, retry_after_error,
-    schedule, set_state, stops_pass,
+    BlobDocuments, BlobWork, DEFAULT_UNKNOWN_DOWNLOAD_BYTES, DownloadTier, Fetched, Ports,
+    RunningPass, TransferResult, VisibleCache, backoff_ms, mark_failed_if_exhausted,
+    merge_stopped_error, retry_after_error, schedule, set_state, stops_pass,
 };
 use crate::{
     ClientError, ClientResult,
@@ -91,6 +91,8 @@ pub struct BlobPassReport {
     pub deferred: usize,
     /// Blobs that a document refers to and that came from the local store or the server.
     pub fetched: Vec<String>,
+    /// Background-prefetched image blobs staged for durable persistence outside `FetchedBlobs`.
+    pub prefetched: Vec<String>,
     /// The error that stopped the pass. Account errors go to the auth coordinator.
     pub stopped: Option<RemoteError>,
 }
@@ -367,7 +369,8 @@ impl BlobSyncQueue {
             if access == BlobSyncAccess::ReadOnly {
                 pass.cancel_active_uploads(session);
             }
-            pass.cancel_disallowed_downloads(docs);
+            let allow_prefetch = session.can_dispatch_prefetch_tier();
+            pass.cancel_disallowed_downloads(session, docs, allow_prefetch);
             if pass.active.is_empty() && !pass.has_queued() {
                 self.running = None;
             }
@@ -391,37 +394,42 @@ impl BlobSyncQueue {
                 self.fetch_retry.clear();
                 self.last_workspace = Some(ws_key);
             }
+            let allow_prefetch = session.can_dispatch_prefetch_tier();
             if self.running.is_none() {
-                let (uploads, foreground_downloads, background_downloads) =
+                let (uploads, foreground_downloads, background_downloads, prefetch_downloads) =
                     self.plan(session, access, docs, now_ms, &mut report, None);
                 if !uploads.is_empty()
                     || !foreground_downloads.is_empty()
                     || !background_downloads.is_empty()
+                    || !prefetch_downloads.is_empty()
                 {
                     let mut pass = RunningPass {
                         scope,
                         workspace_id,
+                        session_instance_id: session.blob_prefetch.instance_id,
                         uploads,
                         foreground_downloads,
                         background_downloads,
+                        prefetch_downloads,
                         active: Vec::new(),
                         in_flight_keys: BTreeSet::new(),
                         in_flight_bytes: 0,
                         idle_ports: Vec::new(),
                     };
-                    pass.fill_slots(session, self.limits, ports_factory);
+                    pass.fill_slots(session, self.limits, allow_prefetch, ports_factory);
                     if !pass.active.is_empty() {
                         self.running = Some(pass);
                     }
                 }
             } else if let Some(mut pass) = self.running.take() {
                 pass.reclassify_downloads(docs);
-                let (uploads, fg, bg) =
+                let (uploads, fg, bg, prefetch) =
                     self.plan(session, access, docs, now_ms, &mut report, Some(&mut pass));
                 pass.uploads.extend(uploads);
                 pass.foreground_downloads.extend(fg);
                 pass.background_downloads.extend(bg);
-                pass.fill_slots(session, self.limits, ports_factory);
+                pass.prefetch_downloads.extend(prefetch);
+                pass.fill_slots(session, self.limits, allow_prefetch, ports_factory);
                 if !pass.active.is_empty() {
                     self.running = Some(pass);
                 }
@@ -464,6 +472,8 @@ impl BlobSyncQueue {
                     &pass.scope,
                     &pass.workspace_id,
                     &meta.key,
+                    meta.document.as_deref(),
+                    meta.tier,
                     result,
                     now_ms,
                     &mut report,
@@ -477,7 +487,9 @@ impl BlobSyncQueue {
                 }
                 break;
             }
-            pass.fill_slots(session, self.limits, ports_factory);
+            let allow_prefetch = session.can_dispatch_prefetch_tier();
+            pass.cancel_disallowed_downloads(session, docs, allow_prefetch);
+            pass.fill_slots(session, self.limits, allow_prefetch, ports_factory);
             if !pass.active.is_empty() {
                 self.running = Some(pass);
             }
@@ -485,7 +497,9 @@ impl BlobSyncQueue {
         Ok((completed || report != BlobPassReport::default()).then_some(report))
     }
 
-    /// Plan due uploads and downloads split into upload, foreground, and background queues.
+    /// Plan due uploads and downloads split into upload, foreground, background, and Tier-3
+    /// prefetch queues.
+    #[allow(clippy::type_complexity)]
     fn plan(
         &mut self,
         session: &mut WorkspaceSession,
@@ -494,10 +508,16 @@ impl BlobSyncQueue {
         now_ms: i64,
         report: &mut BlobPassReport,
         mut existing: Option<&mut RunningPass>,
-    ) -> (VecDeque<BlobWork>, VecDeque<BlobWork>, VecDeque<BlobWork>) {
+    ) -> (
+        VecDeque<BlobWork>,
+        VecDeque<BlobWork>,
+        VecDeque<BlobWork>,
+        VecDeque<BlobWork>,
+    ) {
         let mut uploads = VecDeque::new();
         let mut foreground_downloads = VecDeque::new();
         let mut background_downloads = VecDeque::new();
+        let mut prefetch_downloads = VecDeque::new();
         let mut planned_keys = BTreeSet::new();
 
         if access == BlobSyncAccess::ReadWrite {
@@ -552,7 +572,12 @@ impl BlobSyncQueue {
                 ..
             }
         ) {
-            return (uploads, foreground_downloads, background_downloads);
+            return (
+                uploads,
+                foreground_downloads,
+                background_downloads,
+                prefetch_downloads,
+            );
         }
         for (key, doc_id) in missing {
             let foreground = docs.is_foreground(&doc_id);
@@ -581,7 +606,11 @@ impl BlobSyncQueue {
                     key,
                     address,
                     document: doc_id,
-                    foreground,
+                    tier: if foreground {
+                        DownloadTier::Foreground
+                    } else {
+                        DownloadTier::Background
+                    },
                     read_local: matches!(docs, BlobDocuments::Open { .. }),
                     estimated_bytes,
                 };
@@ -592,7 +621,36 @@ impl BlobSyncQueue {
                 }
             }
         }
-        (uploads, foreground_downloads, background_downloads)
+
+        // Tier-3 background image prefetch: allowed even on mobile Home (`visible == None`) once
+        // local catalog is seeded and policy/budget/network allow. Always `read_local: false`.
+        if session.can_dispatch_prefetch_tier() {
+            for (key, doc_id) in session.prefetch_candidates(now_ms, 8) {
+                if existing
+                    .as_deref()
+                    .is_some_and(|pass| pass.contains_key(&key))
+                    || !planned_keys.insert(key.clone())
+                {
+                    continue;
+                }
+                if let Some(address) = session.doc_address(&doc_id) {
+                    prefetch_downloads.push_back(BlobWork::Download {
+                        key,
+                        address,
+                        document: doc_id,
+                        tier: DownloadTier::Prefetch,
+                        read_local: false,
+                        estimated_bytes: DEFAULT_UNKNOWN_DOWNLOAD_BYTES,
+                    });
+                }
+            }
+        }
+        (
+            uploads,
+            foreground_downloads,
+            background_downloads,
+            prefetch_downloads,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -602,6 +660,8 @@ impl BlobSyncQueue {
         scope: &AccountScope,
         workspace_id: &str,
         key: &str,
+        source_doc: Option<&str>,
+        tier: Option<DownloadTier>,
         result: TransferResult,
         now_ms: i64,
         report: &mut BlobPassReport,
@@ -630,9 +690,54 @@ impl BlobSyncQueue {
                 set_state(session, key, state);
                 retry_after_error(&mut self.retry, key, now_ms, error, report);
             }
+            TransferResult::Download(Err(error)) if tier == Some(DownloadTier::Prefetch) => {
+                // Tier-3 failure isolation: cooldown only in `BlobPrefetchState`; NEVER call
+                // `session.mark_blob_fetch_failed(key)`.
+                session.record_prefetch_failure(key, now_ms, &error);
+                if matches!(
+                    error,
+                    RemoteError::AccountDeleted
+                        | RemoteError::PermissionRevoked
+                        | RemoteError::SessionExpired
+                ) {
+                    merge_stopped_error(&mut report.stopped, error);
+                }
+            }
             TransferResult::Download(Err(error)) => {
                 retry_after_error(&mut self.fetch_retry, key, now_ms, error, report);
                 mark_failed_if_exhausted(&self.fetch_retry, session, key);
+            }
+            TransferResult::Download(Ok(fetched)) if tier == Some(DownloadTier::Prefetch) => {
+                let (bytes, from_server) = match fetched {
+                    Fetched::Stored(bytes) => (bytes, false),
+                    Fetched::Server(bytes) => (bytes, true),
+                };
+                if session.is_blob_referenced(key) {
+                    // User opened a doc referencing `key` while prefetch was in flight: promote
+                    // directly to foreground `FetchedBlobs` so the editor displays it immediately.
+                    if session.store_fetched_blob(key, bytes, from_server) {
+                        self.fetch_retry.remove(key);
+                        report.fetched.push(key.to_owned());
+                    }
+                } else if !session.is_prefetch_key_still_valid(key, source_doc) {
+                    // Source doc was trashed, deleted, revoked, or dropped this image while the
+                    // transfer was in flight: discard without staging or persisting.
+                    return;
+                } else {
+                    match session.store_prefetched_blob_outcome(key, bytes) {
+                        super::blob_prefetch::PrefetchStoreOutcome::Staged => {
+                            report.prefetched.push(key.to_owned());
+                        }
+                        super::blob_prefetch::PrefetchStoreOutcome::PermanentSkip => {}
+                        super::blob_prefetch::PrefetchStoreOutcome::StagingFull => {
+                            session.record_prefetch_failure(
+                                key,
+                                now_ms,
+                                &RemoteError::Protocol("prefetched blob rejected".into()),
+                            );
+                        }
+                    }
+                }
             }
             TransferResult::Download(Ok(fetched)) => {
                 if !session.is_blob_referenced(key) {

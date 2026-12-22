@@ -154,6 +154,8 @@ impl WorkspaceSession {
             } else if let Some(bytes) = self.fetched_blobs.bytes.get(key).cloned() {
                 self.fetched_blobs.touch(key);
                 already_loaded.insert(key.clone(), bytes);
+            } else if let Some(bytes) = self.promote_staged_prefetch_to_fetched(key) {
+                already_loaded.insert(key.clone(), bytes);
             } else if missing_keys.len() < budget.max_items {
                 missing_keys.push(key.clone());
             } else {

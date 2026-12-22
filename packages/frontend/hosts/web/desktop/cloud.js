@@ -267,15 +267,33 @@ export function createDesktopCloud(env, origin, locks, flush, search) {
       }
       const dbName = formatIdbName(options);
       let blobUploadRevision = 0;
+      let blobCatalogRevision = 0;
       const wakeBlobUploads = () => {
         blobUploadRevision = (blobUploadRevision + 1) >>> 0;
         queueWake();
       };
+      const bumpBlobCatalog = () => {
+        blobCatalogRevision = (blobCatalogRevision + 1) >>> 0;
+        queueWake();
+      };
       const unsubscribeBlobChanges = storage.subscribeChanges(
-        ({ blobsUpdated }) => {
+        ({ blobsUpdated, blobsPrefetched = [], blobsDeleted }) => {
           if (blobsUpdated.length) wakeBlobUploads();
+          if (
+            blobsUpdated.length ||
+            blobsPrefetched.length ||
+            blobsDeleted.length
+          ) {
+            bumpBlobCatalog();
+          }
         }
       );
+      const wakeOnNetworkChange = () => queueWake();
+      const targetGlobal = env.window ?? env;
+      targetGlobal?.addEventListener?.('online', wakeOnNetworkChange);
+      targetGlobal?.addEventListener?.('offline', wakeOnNetworkChange);
+      const netConn = env.navigator?.connection;
+      netConn?.addEventListener?.('change', wakeOnNetworkChange);
       // A new leader may send the writes that waited: wake the shell at once.
       const lease = createReplicatorLease({
         dbName,
@@ -358,6 +376,9 @@ export function createDesktopCloud(env, origin, locks, flush, search) {
         disconnect();
         lease.release();
         unsubscribeBlobChanges();
+        targetGlobal?.removeEventListener?.('online', wakeOnNetworkChange);
+        targetGlobal?.removeEventListener?.('offline', wakeOnNetworkChange);
+        netConn?.removeEventListener?.('change', wakeOnNetworkChange);
         storage.close();
         search?.closeReplica(shellId, dbName);
       };
@@ -487,12 +508,47 @@ export function createDesktopCloud(env, origin, locks, flush, search) {
             },
           ]);
           wakeBlobUploads();
+          bumpBlobCatalog();
         },
         async pendingBlobUploads() {
           const blobs = await storage.listPendingBlobUploads(origin);
           return blobs.map(({ key, mime, data }) => [key, mime, data]);
         },
+        async listBlobSizes() {
+          return storage.listBlobSizes();
+        },
+        async writePrefetchedBlobs(blobs) {
+          if (closed) {
+            return { written: [], skipped: [], quotaExceeded: false };
+          }
+          return storage.writePrefetchedBlobs(blobs, origin);
+        },
+        async readDocFramesBatch(docIds) {
+          const map = await storage.getDocsByIdsRaw(docIds);
+          return [...map.entries()];
+        },
+        async estimateStorageQuota() {
+          try {
+            const estimate = env.navigator?.storage?.estimate;
+            if (typeof estimate !== 'function') return null;
+            const res = await estimate.call(env.navigator.storage);
+            const quota = Number(res?.quota);
+            const usage = Number(res?.usage);
+            if (
+              !Number.isFinite(quota) ||
+              quota <= 0 ||
+              !Number.isFinite(usage) ||
+              usage < 0
+            ) {
+              return null;
+            }
+            return [usage, quota];
+          } catch {
+            return null;
+          }
+        },
         blobUploadRevision: () => blobUploadRevision,
+        blobCatalogRevision: () => blobCatalogRevision,
       };
     },
   };

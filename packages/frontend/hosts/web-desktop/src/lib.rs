@@ -42,6 +42,44 @@ fn cookie_user_id(cookie: Option<String>) -> Option<String> {
     cookie.filter(|id| !id.is_empty())
 }
 
+/// Evaluate Web Desktop network metering with Safari 17+ polarity:
+/// `navigator.connection == undefined` (`has_connection == false`) returns `Unknown` (which
+/// Web Desktop policy ALLOWS), pausing only when offline, `saveData == true`, or `2g`/`slow-2g`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn evaluate_web_network_metering(
+    online: Option<bool>,
+    has_connection: bool,
+    save_data: bool,
+    effective_type: Option<&str>,
+) -> affine_client::space_sync::NetworkMetering {
+    use affine_client::space_sync::NetworkMetering;
+    if online == Some(false) {
+        return NetworkMetering::Metered;
+    }
+    if !has_connection {
+        return NetworkMetering::Unknown;
+    }
+    if save_data || matches!(effective_type, Some("slow-2g" | "2g")) {
+        return NetworkMetering::Metered;
+    }
+    NetworkMetering::Unmetered
+}
+
+/// Evaluate `navigator.storage.estimate()` headroom: pause when `quota > 0` and either fewer than
+/// `256 MiB` remain or usage ratio is `>= 85%`. Fail-open (`true`) when `quota == 0`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn evaluate_web_storage_quota(usage: u64, quota: u64) -> bool {
+    const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
+    if quota == 0 {
+        return true;
+    }
+    let free = quota.saturating_sub(usage);
+    if free < MIN_FREE_BYTES {
+        return false;
+    }
+    usage.saturating_mul(100) < quota.saturating_mul(85)
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn is_web_desktop_public_url(url: &str, origin: &str) -> bool {
     public_address(url, origin).is_some()
@@ -540,6 +578,100 @@ mod tests {
                 cookie_user_id(cookie.map(str::to_owned)).as_deref(),
                 user,
                 "{cookie:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_network_metering_honors_safari_undefined_connection_and_pauses_on_save_data_or_2g() {
+        use affine_client::space_sync::{BlobPrefetchPolicy, NetworkMetering};
+
+        let policy = BlobPrefetchPolicy::web_desktop();
+        for (case, online, has_conn, save_data, eff, expected_metering, expected_allow) in [
+            (
+                "safari-no-connection-api",
+                Some(true),
+                false,
+                false,
+                None,
+                NetworkMetering::Unknown,
+                true,
+            ),
+            (
+                "offline",
+                Some(false),
+                false,
+                false,
+                None,
+                NetworkMetering::Metered,
+                false,
+            ),
+            (
+                "save-data",
+                Some(true),
+                true,
+                true,
+                Some("4g"),
+                NetworkMetering::Metered,
+                false,
+            ),
+            (
+                "slow-2g",
+                Some(true),
+                true,
+                false,
+                Some("slow-2g"),
+                NetworkMetering::Metered,
+                false,
+            ),
+            (
+                "2g",
+                Some(true),
+                true,
+                false,
+                Some("2g"),
+                NetworkMetering::Metered,
+                false,
+            ),
+            (
+                "4g-allowed",
+                Some(true),
+                true,
+                false,
+                Some("4g"),
+                NetworkMetering::Unmetered,
+                true,
+            ),
+        ] {
+            let metering = super::evaluate_web_network_metering(online, has_conn, save_data, eff);
+            assert_eq!(metering, expected_metering, "{case}");
+            assert_eq!(
+                policy.allows_prefetch(metering, true),
+                expected_allow,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_storage_quota_guard_enforces_free_headroom_ratio_and_fail_open() {
+        const MIB: u64 = 1024 * 1024;
+        for (case, usage, quota, expected) in [
+            ("unavailable-fail-open", 0, 0, true),
+            ("plenty-of-room", 100 * MIB, 2048 * MIB, true),
+            ("under-256mib-free", 800 * MIB, 1000 * MIB, false),
+            ("at-85-percent", 8500 * MIB, 10000 * MIB, false),
+            (
+                "below-85-percent-and-256mib-free",
+                8400 * MIB,
+                10000 * MIB,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                super::evaluate_web_storage_quota(usage, quota),
+                expected,
+                "{case}"
             );
         }
     }

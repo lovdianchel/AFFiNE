@@ -24,6 +24,13 @@ const BLOB_DOWNLOAD_MISSES_SHOWN_FAILED: u32 = 3;
 pub(super) const DEFAULT_UNKNOWN_DOWNLOAD_BYTES: usize =
     super::blob_queue::MAX_IN_FLIGHT_BLOB_BYTES / 2;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DownloadTier {
+    Foreground,
+    Background,
+    Prefetch,
+}
+
 pub(super) enum BlobWork {
     Upload {
         key: String,
@@ -34,7 +41,7 @@ pub(super) enum BlobWork {
         key: String,
         address: DocAddress,
         document: String,
-        foreground: bool,
+        tier: DownloadTier,
         read_local: bool,
         estimated_bytes: usize,
     },
@@ -75,7 +82,7 @@ pub(super) struct TransferMeta {
     pub(super) document: Option<String>,
     pub(super) address: Option<DocAddress>,
     pub(super) read_local: bool,
-    pub(super) foreground: bool,
+    pub(super) tier: Option<DownloadTier>,
     pub(super) estimated_bytes: usize,
 }
 
@@ -114,9 +121,11 @@ impl BlobDocuments<'_> {
 pub(super) struct RunningPass {
     pub(super) scope: AccountScope,
     pub(super) workspace_id: String,
+    pub(super) session_instance_id: u64,
     pub(super) uploads: VecDeque<BlobWork>,
     pub(super) foreground_downloads: VecDeque<BlobWork>,
     pub(super) background_downloads: VecDeque<BlobWork>,
+    pub(super) prefetch_downloads: VecDeque<BlobWork>,
     pub(super) active: Vec<Transfer>,
     pub(super) in_flight_keys: BTreeSet<String>,
     pub(super) in_flight_bytes: usize,
@@ -135,13 +144,16 @@ pub(super) struct VisibleCache {
 
 impl RunningPass {
     pub(super) fn belongs_to(&self, session: &WorkspaceSession) -> bool {
-        session.sync_scope.as_ref() == Some(&self.scope) && session.space_id == self.workspace_id
+        session.sync_scope.as_ref() == Some(&self.scope)
+            && session.space_id == self.workspace_id
+            && session.blob_prefetch.instance_id == self.session_instance_id
     }
 
     pub(super) fn has_queued(&self) -> bool {
         !self.uploads.is_empty()
             || !self.foreground_downloads.is_empty()
             || !self.background_downloads.is_empty()
+            || !self.prefetch_downloads.is_empty()
     }
 
     pub(super) fn contains_key(&self, key: &str) -> bool {
@@ -149,6 +161,7 @@ impl RunningPass {
             || self.uploads.iter().any(|w| w.key() == key)
             || self.foreground_downloads.iter().any(|w| w.key() == key)
             || self.background_downloads.iter().any(|w| w.key() == key)
+            || self.prefetch_downloads.iter().any(|w| w.key() == key)
     }
 
     /// Re-bucket queued downloads when the active foreground document changes.
@@ -162,14 +175,15 @@ impl RunningPass {
         {
             if let BlobWork::Download {
                 ref document,
-                ref mut foreground,
+                ref mut tier,
                 ..
             } = item
             {
-                *foreground = docs.is_foreground(document);
-                if *foreground {
+                if docs.is_foreground(document) {
+                    *tier = DownloadTier::Foreground;
                     next_fg.push_back(item);
                 } else {
+                    *tier = DownloadTier::Background;
                     next_bg.push_back(item);
                 }
             }
@@ -177,14 +191,22 @@ impl RunningPass {
         self.foreground_downloads = next_fg;
         self.background_downloads = next_bg;
         for transfer in &mut self.active {
-            if let Some(doc) = transfer.meta.document.as_deref() {
-                transfer.meta.foreground = docs.is_foreground(doc);
+            if let (Some(doc), Some(tier)) = (
+                transfer.meta.document.as_deref(),
+                transfer.meta.tier.as_mut(),
+            ) && *tier != DownloadTier::Prefetch
+            {
+                *tier = if docs.is_foreground(doc) {
+                    DownloadTier::Foreground
+                } else {
+                    DownloadTier::Background
+                };
             }
         }
     }
 
-    /// Promote an in-flight or queued background download to foreground priority if the foreground
-    /// doc now needs it.
+    /// Promote an in-flight or queued background/prefetch download to foreground priority if the
+    /// foreground doc now needs it.
     pub(super) fn promote_background_to_foreground(
         &mut self,
         key: &str,
@@ -198,29 +220,25 @@ impl RunningPass {
         {
             active.meta.address = Some(address);
             active.meta.document = Some(document);
-            active.meta.foreground = true;
+            active.meta.tier = Some(DownloadTier::Foreground);
             return true;
         }
-        let Some(pos) = self
-            .background_downloads
-            .iter()
-            .position(|w| w.key() == key)
-        else {
-            return false;
-        };
-        if let Some(mut item) = self.background_downloads.remove(pos)
-            && let BlobWork::Download {
-                address: ref mut addr,
-                document: ref mut doc,
-                foreground: ref mut fg,
-                ..
-            } = item
-        {
-            *addr = address;
-            *doc = document;
-            *fg = true;
-            self.foreground_downloads.push_front(item);
-            return true;
+        for queue in [&mut self.background_downloads, &mut self.prefetch_downloads] {
+            if let Some(pos) = queue.iter().position(|w| w.key() == key)
+                && let Some(mut item) = queue.remove(pos)
+                && let BlobWork::Download {
+                    address: ref mut addr,
+                    document: ref mut doc,
+                    ref mut tier,
+                    ..
+                } = item
+            {
+                *addr = address;
+                *doc = document;
+                *tier = DownloadTier::Foreground;
+                self.foreground_downloads.push_front(item);
+                return true;
+            }
         }
         false
     }
@@ -242,14 +260,30 @@ impl RunningPass {
         self.uploads.clear();
     }
 
-    pub(super) fn cancel_disallowed_downloads(&mut self, docs: BlobDocuments<'_>) {
+    pub(super) fn cancel_disallowed_downloads(
+        &mut self,
+        session: &WorkspaceSession,
+        docs: BlobDocuments<'_>,
+        allow_prefetch: bool,
+    ) {
         let mut idx = 0;
         while idx < self.active.len() {
-            let disallowed = self.active[idx]
-                .meta
-                .document
-                .as_deref()
-                .is_some_and(|doc| !docs.allows(doc));
+            let disallowed = match self.active[idx].meta.tier {
+                Some(DownloadTier::Prefetch) => {
+                    !session.is_blob_needed_by_open_doc(&self.active[idx].meta.key)
+                        && (!allow_prefetch
+                            || !session.is_prefetch_key_still_valid(
+                                &self.active[idx].meta.key,
+                                self.active[idx].meta.document.as_deref(),
+                            ))
+                }
+                Some(DownloadTier::Foreground | DownloadTier::Background) => self.active[idx]
+                    .meta
+                    .document
+                    .as_deref()
+                    .is_some_and(|doc| !docs.allows(doc)),
+                None => false,
+            };
             if disallowed {
                 let removed = self.active.swap_remove(idx);
                 self.in_flight_keys.remove(&removed.meta.key);
@@ -266,6 +300,48 @@ impl RunningPass {
         };
         self.foreground_downloads.retain(retain_doc);
         self.background_downloads.retain(retain_doc);
+        if !allow_prefetch {
+            self.prefetch_downloads.clear();
+        } else {
+            self.prefetch_downloads.retain(|item| match item {
+                BlobWork::Download { key, document, .. } => {
+                    session.is_prefetch_key_still_valid(key, Some(document.as_str()))
+                }
+                BlobWork::Upload { .. } => true,
+            });
+        }
+    }
+
+    /// Cancel all active Tier-3 prefetch transfers so an exclusive oversized upload or a waiting
+    /// Tier-2 open-doc download can run immediately.
+    fn cancel_active_prefetch(&mut self) -> bool {
+        let mut cancelled = false;
+        let mut idx = 0;
+        while idx < self.active.len() {
+            if self.active[idx].meta.tier == Some(DownloadTier::Prefetch) {
+                let removed = self.active.swap_remove(idx);
+                self.in_flight_keys.remove(&removed.meta.key);
+                self.in_flight_bytes = self
+                    .in_flight_bytes
+                    .saturating_sub(removed.meta.estimated_bytes);
+                if let (Some(document), Some(address)) =
+                    (removed.meta.document, removed.meta.address)
+                {
+                    self.prefetch_downloads.push_front(BlobWork::Download {
+                        key: removed.meta.key,
+                        address,
+                        document,
+                        tier: DownloadTier::Prefetch,
+                        read_local: removed.meta.read_local,
+                        estimated_bytes: removed.meta.estimated_bytes,
+                    });
+                }
+                cancelled = true;
+            } else {
+                idx += 1;
+            }
+        }
+        cancelled
     }
 
     /// Preempt the fewest active background downloads needed so a queued priority item of
@@ -292,23 +368,36 @@ impl RunningPass {
         if fits(self.active.len(), self.in_flight_bytes) {
             return true;
         }
-        // Single items at or above the byte budget cannot share slots with any active transfer;
-        // let active slots drain naturally (has_waiting_priority blocks background backfill).
+        // Single items at or above the byte budget need an empty pool: immediately preempt
+        // Tier-3 prefetch when only Tier-3 is active; otherwise let Tier-1/Tier-2 drain naturally.
         if item_bytes >= limits.max_in_flight_bytes {
+            if pending_slots == 0
+                && !self.active.is_empty()
+                && self
+                    .active
+                    .iter()
+                    .all(|t| t.meta.tier == Some(DownloadTier::Prefetch))
+            {
+                return self.cancel_active_prefetch();
+            }
             return false;
         }
-        let mut bg: Vec<(usize, usize)> = self
+        let mut bg: Vec<(usize, bool, usize)> = self
             .active
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.meta.document.is_some() && !t.meta.foreground)
-            .map(|(idx, t)| (idx, t.meta.estimated_bytes))
+            .filter_map(|(idx, t)| match t.meta.tier {
+                Some(DownloadTier::Prefetch) => Some((idx, true, t.meta.estimated_bytes)),
+                Some(DownloadTier::Background) => Some((idx, false, t.meta.estimated_bytes)),
+                _ => None,
+            })
             .collect();
-        bg.sort_by_key(|a| std::cmp::Reverse(a.1));
+        // Always preempt Tier-3 prefetch before touching Tier-2 open-doc background downloads.
+        bg.sort_by_key(|a| (!a.1, std::cmp::Reverse(a.2)));
         let mut chosen = Vec::new();
         let mut rem_len = self.active.len();
         let mut rem_bytes = self.in_flight_bytes;
-        for (idx, bytes) in bg {
+        for (idx, _, bytes) in bg {
             chosen.push(idx);
             rem_len -= 1;
             rem_bytes = rem_bytes.saturating_sub(bytes);
@@ -320,17 +409,24 @@ impl RunningPass {
                     self.in_flight_bytes = self
                         .in_flight_bytes
                         .saturating_sub(removed.meta.estimated_bytes);
-                    if let (Some(document), Some(address)) =
-                        (removed.meta.document, removed.meta.address)
-                    {
-                        self.background_downloads.push_front(BlobWork::Download {
+                    if let (Some(document), Some(address), Some(tier)) = (
+                        removed.meta.document,
+                        removed.meta.address,
+                        removed.meta.tier,
+                    ) {
+                        let work = BlobWork::Download {
                             key: removed.meta.key,
                             address,
                             document,
-                            foreground: false,
+                            tier,
                             read_local: removed.meta.read_local,
                             estimated_bytes: removed.meta.estimated_bytes,
-                        });
+                        };
+                        if tier == DownloadTier::Prefetch {
+                            self.prefetch_downloads.push_front(work);
+                        } else {
+                            self.background_downloads.push_front(work);
+                        }
                     }
                 }
                 return true;
@@ -339,7 +435,11 @@ impl RunningPass {
         false
     }
 
-    fn pop_next_fitting(&mut self, limits: BlobSyncLimits) -> Option<BlobWork> {
+    fn pop_next_fitting(
+        &mut self,
+        limits: BlobSyncLimits,
+        allow_prefetch: bool,
+    ) -> Option<BlobWork> {
         let active_uploads = self
             .active
             .iter()
@@ -378,6 +478,21 @@ impl RunningPass {
                 return queue.remove(pos);
             }
         }
+
+        // Strict Tier-3 dispatch: only when Tier-1 and Tier-2 are completely idle (0 queued,
+        // 0 in-flight), at most 1 active prefetch slot (<= 8 MiB reservation), and policy allows.
+        if allow_prefetch
+            && self.uploads.is_empty()
+            && self.foreground_downloads.is_empty()
+            && self.background_downloads.is_empty()
+            && self.active.is_empty()
+            && let Some(pos) = self
+                .prefetch_downloads
+                .iter()
+                .position(|item| !self.in_flight_keys.contains(item.key()))
+        {
+            return self.prefetch_downloads.remove(pos);
+        }
         None
     }
 
@@ -385,11 +500,12 @@ impl RunningPass {
         &mut self,
         session: &mut WorkspaceSession,
         limits: BlobSyncLimits,
+        allow_prefetch: bool,
         ports_factory: &mut dyn FnMut() -> Option<Ports>,
     ) {
         let max_slots = limits.max_concurrent.max(1);
-        // If slots hold hanging background downloads, preempt up to 1 for uploads and 1 for
-        // foreground downloads in the same turn when the queued priority items can dispatch.
+        // If slots hold hanging background or prefetch downloads, preempt Tier-3 first (then
+        // Tier-2) so queued priority items dispatch in the same turn.
         let active_uploads = self
             .active
             .iter()
@@ -406,7 +522,7 @@ impl RunningPass {
         let active_fg = self
             .active
             .iter()
-            .filter(|t| t.meta.document.is_some() && t.meta.foreground)
+            .filter(|t| t.meta.tier == Some(DownloadTier::Foreground))
             .count();
         let fg_bytes = (active_fg == 0)
             .then(|| {
@@ -427,19 +543,34 @@ impl RunningPass {
         if let Some(bytes) = fg_bytes {
             self.preempt_background_for(bytes, reserved_bytes, pending_slots, limits);
         }
+        // Tier-3 must also yield immediately to any queued Tier-2 open-doc download.
+        if !self.background_downloads.is_empty()
+            && self
+                .active
+                .iter()
+                .any(|t| t.meta.tier == Some(DownloadTier::Prefetch))
+        {
+            self.cancel_active_prefetch();
+        }
         while self.active.len() < max_slots {
-            let Some(item) = self.pop_next_fitting(limits) else {
+            let Some(item) = self.pop_next_fitting(limits, allow_prefetch) else {
                 break;
             };
             let Some(ports) = self.idle_ports.pop().or_else(&mut *ports_factory) else {
                 match &item {
                     BlobWork::Upload { .. } => self.uploads.push_front(item),
                     BlobWork::Download {
-                        foreground: true, ..
+                        tier: DownloadTier::Foreground,
+                        ..
                     } => self.foreground_downloads.push_front(item),
                     BlobWork::Download {
-                        foreground: false, ..
+                        tier: DownloadTier::Background,
+                        ..
                     } => self.background_downloads.push_front(item),
+                    BlobWork::Download {
+                        tier: DownloadTier::Prefetch,
+                        ..
+                    } => self.prefetch_downloads.push_front(item),
                 }
                 break;
             };
@@ -515,7 +646,7 @@ fn stopped_error_priority(error: &RemoteError) -> u8 {
     }
 }
 
-fn merge_stopped_error(current: &mut Option<RemoteError>, candidate: RemoteError) {
+pub(super) fn merge_stopped_error(current: &mut Option<RemoteError>, candidate: RemoteError) {
     if !stops_pass(&candidate) {
         return;
     }
@@ -577,7 +708,7 @@ fn start_transfer(
                     document: None,
                     address: None,
                     read_local: false,
-                    foreground: false,
+                    tier: None,
                     estimated_bytes,
                 },
                 request: Box::pin(async move {
@@ -593,7 +724,7 @@ fn start_transfer(
             key,
             address,
             document,
-            foreground,
+            tier,
             read_local,
             estimated_bytes,
         } => {
@@ -605,7 +736,7 @@ fn start_transfer(
                     document: Some(document),
                     address: Some(saved_address),
                     read_local,
-                    foreground,
+                    tier: Some(tier),
                     estimated_bytes,
                 },
                 request: Box::pin(async move {

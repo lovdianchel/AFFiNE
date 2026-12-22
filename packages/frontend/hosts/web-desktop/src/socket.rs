@@ -196,6 +196,11 @@ pub(crate) fn into_workspace_io(value: JsValue) -> ClientResult<WorkspaceIo> {
         "pendingWrites",
         "persist",
         "readBlobs",
+        "listBlobSizes",
+        "writePrefetchedBlobs",
+        "readDocFramesBatch",
+        "estimateStorageQuota",
+        "blobCatalogRevision",
     ] {
         let member = Reflect::get(&value, &method.into()).map_err(browser_error)?;
         if !member.is_function() {

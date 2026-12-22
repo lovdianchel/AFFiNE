@@ -1,4 +1,5 @@
 import Darwin
+import Network
 import QuartzCore
 import UIKit
 import UniformTypeIdentifiers
@@ -2010,6 +2011,7 @@ final class MetalHostViewController:
   private(set) var lastBootstrapError: Error?
   private var bootstrapTask: Task<Void, Never>?
   private var hostHandle: OpaquePointer?
+  private var networkPathMonitor: NWPathMonitor?
   private var displayLink: CADisplayLink?
   private var displayLinkProxy: DisplayLinkProxy?
   private var timerWakeWorkItem: DispatchWorkItem?
@@ -2205,6 +2207,16 @@ final class MetalHostViewController:
         editorMetalLayer = metalLayer
       }
       paywallBridge.attach(host: handle)
+      let monitor = NWPathMonitor()
+      monitor.pathUpdateHandler = { [weak self] path in
+        let unmetered = path.status == .satisfied && !path.isExpensive && !path.isConstrained
+        Task { @MainActor in
+          guard let self, let liveHandle = self.hostHandle else { return }
+          affine_ios_host_set_network_unmetered(liveHandle, unmetered)
+        }
+      }
+      monitor.start(queue: DispatchQueue(label: "affine.ios.network-path", qos: .utility))
+      networkPathMonitor = monitor
     }
     applyClearColor(TextRenderingBridge.defaultClearColorRgba)
 
@@ -2410,6 +2422,8 @@ final class MetalHostViewController:
   }
 
   deinit {
+    networkPathMonitor?.cancel()
+    networkPathMonitor = nil
     bootstrapTask?.cancel()
     bootstrapTask = nil
     cloudBridgeStorage?.close()

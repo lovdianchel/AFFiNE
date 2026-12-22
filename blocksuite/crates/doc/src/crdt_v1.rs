@@ -3,8 +3,8 @@
 
 use y_octo::{
     Any, Doc, DocOptions, DocSession, JwstCodecError, SessionConfig, SessionReadValue,
-    SessionUndoConfig, StateVector, TypePath, TypeTarget, Update, diff_update_v1, merge_updates_v1,
-    revert_update_v1_with_max_remote_integration_steps, validate_update_v1,
+    SessionUndoConfig, StateVector, TypePath, TypeTarget, Update, Value, diff_update_v1,
+    merge_updates_v1, revert_update_v1_with_max_remote_integration_steps, validate_update_v1,
 };
 pub use y_octo::{SessionCommit, SessionOriginKind};
 
@@ -54,6 +54,11 @@ pub fn validate_crdt_snapshot_v1(snapshot: &[u8]) -> DocResult {
 /// Check that a complete V1 snapshot opens within `max_steps` integration steps and without
 /// missing dependencies.
 pub fn validate_crdt_snapshot_v1_with_budget(snapshot: &[u8], max_steps: usize) -> DocResult {
+    let _doc = validate_snapshot_doc_v1(snapshot, max_steps)?;
+    Ok(())
+}
+
+fn validate_snapshot_doc_v1(snapshot: &[u8], max_steps: usize) -> DocResult<Doc> {
     let mut doc = DocOptions::from_identity(0, String::new())
         .auto_gc(false)
         .build()
@@ -64,7 +69,77 @@ pub fn validate_crdt_snapshot_v1_with_budget(snapshot: &[u8], max_steps: usize) 
             JwstCodecError::IncompleteDocument("snapshot has pending updates".into()).into(),
         );
     }
-    Ok(())
+    Ok(doc)
+}
+
+fn extract_image_blob_keys_from_doc(doc: &Doc) -> Vec<String> {
+    let Ok(blocks) = doc.get_map("blocks") else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for (_, value) in blocks.iter() {
+        let Value::Map(block) = value else {
+            continue;
+        };
+        let is_image = matches!(
+            block.get("sys:flavour"),
+            Some(Value::Any(Any::String(flavour))) if flavour == "affine:image"
+        );
+        if !is_image {
+            continue;
+        }
+        if let Some(Value::Any(Any::String(source_id))) = block.get("prop:sourceId") {
+            let trimmed = source_id.trim();
+            if !trimmed.is_empty() {
+                keys.push(trimmed.to_owned());
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Validate a complete V1 snapshot within `max_steps` integration steps and return sorted,
+/// deduplicated `affine:image` `prop:sourceId` keys without a second CRDT decode.
+pub fn validate_and_extract_image_blob_keys_v1_with_budget(
+    snapshot: &[u8],
+    max_steps: usize,
+) -> DocResult<Vec<String>> {
+    let doc = validate_snapshot_doc_v1(snapshot, max_steps)?;
+    Ok(extract_image_blob_keys_from_doc(&doc))
+}
+
+/// Apply one or more persisted V1 frames (`snapshot` + `updates`) onto one bare `y_octo::Doc`
+/// without re-encoding a merged buffer, returning sorted, deduplicated `affine:image` keys.
+pub fn extract_image_blob_keys_from_updates_v1_with_budget<'a, I>(
+    updates: I,
+    max_steps: usize,
+) -> DocResult<Vec<String>>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let mut doc = DocOptions::from_identity(0, String::new())
+        .auto_gc(false)
+        .build()
+        .with_max_remote_integration_steps(max_steps);
+    let mut applied = false;
+    for frame in updates {
+        if is_empty_crdt_update(frame) {
+            continue;
+        }
+        doc.apply_update(Update::decode_v1(frame)?)?;
+        applied = true;
+    }
+    if !applied {
+        return Ok(Vec::new());
+    }
+    if doc.has_pending_updates() {
+        return Err(
+            JwstCodecError::IncompleteDocument("updates have pending dependencies".into()).into(),
+        );
+    }
+    Ok(extract_image_blob_keys_from_doc(&doc))
 }
 
 /// Decode a complete V1 snapshot once and return its read-only page.
@@ -328,6 +403,169 @@ mod tests {
         assert_eq!(
             extract_subdoc_guids_from_root_updates(&[&merged_root]).unwrap(),
             vec!["live-guid".to_string()]
+        );
+    }
+
+    #[test]
+    fn extract_image_blob_keys_filters_images_only_and_handles_multi_frame_updates() {
+        use crate::schema::BlockSpec;
+
+        let mut no_img = PageDocSession::new("no-img", 1).unwrap();
+        no_img
+            .add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Plain".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        no_img
+            .add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .unwrap();
+        no_img
+            .add_block(
+                "att",
+                BlockSpec::Attachment {
+                    name: "doc.pdf".into(),
+                    size: 128,
+                    mime_type: "application/pdf".into(),
+                    source_id: "blob-pdf".into(),
+                    caption: String::new(),
+                    embed: false,
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .unwrap();
+        let no_img_snap = no_img.encode_update_v1().unwrap();
+        let extracted = validate_and_extract_image_blob_keys_v1_with_budget(
+            &no_img_snap,
+            TRUSTED_INTEGRATION_MAX_STEPS,
+        )
+        .unwrap();
+        assert!(extracted.is_empty());
+        assert_eq!(extracted.capacity(), 0);
+
+        let mut with_imgs = PageDocSession::new("with-imgs", 1).unwrap();
+        with_imgs
+            .add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Images".into(),
+                },
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        with_imgs
+            .add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                2,
+            )
+            .unwrap();
+        with_imgs
+            .add_block(
+                "img-page",
+                BlockSpec::Image {
+                    source_id: " key-b ".into(),
+                    caption: String::new(),
+                    width: 100.0,
+                    height: 80.0,
+                    xywh: None,
+                },
+                Some("note"),
+                None,
+                3,
+            )
+            .unwrap();
+        with_imgs
+            .add_block(
+                "img-empty",
+                BlockSpec::Image {
+                    source_id: "   ".into(),
+                    caption: String::new(),
+                    width: 10.0,
+                    height: 10.0,
+                    xywh: None,
+                },
+                Some("note"),
+                None,
+                4,
+            )
+            .unwrap();
+        let sv1 = with_imgs.encode_state_vector_v1().unwrap();
+        let frame1 = with_imgs.encode_update_v1().unwrap();
+
+        with_imgs
+            .add_block(
+                "img-edgeless",
+                BlockSpec::Image {
+                    source_id: "key-a".into(),
+                    caption: String::new(),
+                    width: 200.0,
+                    height: 150.0,
+                    xywh: Some("[0,0,200,150]".into()),
+                },
+                Some("root"),
+                None,
+                5,
+            )
+            .unwrap();
+        with_imgs
+            .add_block(
+                "img-dup",
+                BlockSpec::Image {
+                    source_id: "key-b".into(),
+                    caption: String::new(),
+                    width: 50.0,
+                    height: 50.0,
+                    xywh: None,
+                },
+                Some("note"),
+                None,
+                6,
+            )
+            .unwrap();
+        let full_snap = with_imgs.encode_update_v1().unwrap();
+        let frame2 = diff_update_v1(&full_snap, &sv1).unwrap();
+
+        assert_eq!(
+            validate_and_extract_image_blob_keys_v1_with_budget(
+                &full_snap,
+                TRUSTED_INTEGRATION_MAX_STEPS
+            )
+            .unwrap(),
+            vec!["key-a".to_string(), "key-b".to_string()]
+        );
+        assert_eq!(
+            extract_image_blob_keys_from_updates_v1_with_budget(
+                [&[0, 0][..], frame1.as_slice(), frame2.as_slice()],
+                TRUSTED_INTEGRATION_MAX_STEPS
+            )
+            .unwrap(),
+            vec!["key-a".to_string(), "key-b".to_string()]
+        );
+        assert!(
+            extract_image_blob_keys_from_updates_v1_with_budget(
+                [&[][..], &[0, 0][..]],
+                TRUSTED_INTEGRATION_MAX_STEPS
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 }

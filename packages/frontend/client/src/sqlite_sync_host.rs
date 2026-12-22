@@ -40,6 +40,11 @@ impl SqliteSyncHost {
         (!storage.is_read_only() && path != ":memory:").then_some(path)
     }
 
+    /// Clone the underlying store handle and Tokio runtime for off-lock async reads.
+    pub fn clone_store_and_runtime(&self) -> (Arc<SqliteWorkspaceStore>, Handle) {
+        (self.store.clone(), self.runtime.clone())
+    }
+
     /// Read a blob on the store runtime without taking the session or transport lock.
     pub async fn read_blob(&self, key: &str) -> ClientResult<Option<Vec<u8>>> {
         let (store, key) = (self.store.clone(), key.to_owned());

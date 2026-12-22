@@ -3579,3 +3579,41 @@ void test('pending markers of a desktop replica merge across a reopen, a deletio
   tabs.second.close();
   tabs.reopened.close();
 });
+
+void test('listBlobSizes reads only the blobs metadata store and skips soft-deleted entries', async () => {
+  const indexedDB = createMemoryIdbFactory();
+  const storage = createIdbWorkspaceStorage({
+    flavour: 'local',
+    type: 'workspace',
+    id: 'ws-blob-sizes',
+    indexedDB,
+  });
+  await storage.open();
+  await storage.setBlob({
+    key: 'img-a',
+    mime: 'image/png',
+    data: new Uint8Array([1, 2, 3, 4]),
+  });
+  await storage.setBlob({
+    key: 'img-b',
+    mime: 'image/jpeg',
+    data: new Uint8Array([5, 6]),
+  });
+  await storage.deleteBlob('img-b', false);
+
+  const db = await storage.open();
+  const origTx = db.transaction.bind(db);
+  const openedStores = [];
+  db.transaction = (stores, mode) => {
+    openedStores.push([].concat(stores));
+    return origTx(stores, mode);
+  };
+  try {
+    const sizes = await storage.listBlobSizes();
+    assert.deepEqual(sizes, [['img-a', 4]]);
+    assert.deepEqual(openedStores, [['blobs']]);
+  } finally {
+    db.transaction = origTx;
+    storage.close();
+  }
+});

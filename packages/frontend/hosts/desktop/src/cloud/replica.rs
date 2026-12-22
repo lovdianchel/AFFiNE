@@ -120,6 +120,7 @@ pub(crate) struct Replica {
     /// The blob uploads and downloads of the replica. They run on the UI thread, where the
     /// ports run, while the replica syncs.
     blobs: BlobSyncQueue,
+    prefetch_bootstrap: Option<JoinHandle<()>>,
 }
 
 /// The blobs of the replica database, read on the store runtime.
@@ -227,6 +228,7 @@ impl Replica {
                     .restore_pending_blob_uploads(&mut session, now_ms)
                     .await?;
                 session.set_fetched_blob_budget(DESKTOP_FETCHED_BLOB_BUDGET_BYTES);
+                super::blob_prefetch::configure_desktop_prefetch(&mut session);
                 session.set_local_blob_batch_reader(Arc::new(StoredBlobs {
                     store: store.store.clone(),
                     runtime: store.runtime.clone(),
@@ -249,8 +251,15 @@ impl Replica {
         let url = socket_url(&scope.origin);
         let bridge: Arc<Mutex<dyn HostBridge + Send>> = sockets.clone();
         let sync = SqliteSyncHost::new(store.clone(), bridge, url.clone(), runtime.clone());
+        let session = Arc::new(Mutex::new(session));
+        let prefetch_bootstrap = Some(super::blob_prefetch::spawn_desktop_prefetch_bootstrap(
+            store.clone(),
+            session.clone(),
+            sockets.clone(),
+            &runtime,
+        ));
         Ok(Self {
-            session: Arc::new(Mutex::new(session)),
+            session,
             editor: PendingUpdates::default(),
             store,
             sync,
@@ -265,6 +274,7 @@ impl Replica {
             tick: None,
             events: guard,
             blobs: BlobSyncQueue::new(),
+            prefetch_bootstrap,
         })
     }
 
@@ -606,7 +616,10 @@ impl Replica {
         match polled {
             Ok(report) => {
                 let report = report?;
-                if !report.uploaded.is_empty() || !report.fetched.is_empty() {
+                if !report.uploaded.is_empty()
+                    || !report.fetched.is_empty()
+                    || !report.prefetched.is_empty()
+                {
                     waker.wake();
                 }
                 report.stopped.filter(|error| {
@@ -654,6 +667,9 @@ impl Replica {
 
     /// Write the pending edits, close the socket, and close the database.
     pub(crate) fn close(mut self, now_ms: i64) -> ClientResult<()> {
+        if let Some(task) = self.prefetch_bootstrap.take() {
+            task.abort();
+        }
         self.next_epoch();
         lock(&self.sockets).close_all();
         let saved = self.save(now_ms);
@@ -664,6 +680,9 @@ impl Replica {
     /// Drop the edits that the database does not hold yet, close the socket, and close the
     /// database without a write. The caller deletes the database files.
     pub(crate) fn discard(mut self) {
+        if let Some(task) = self.prefetch_bootstrap.take() {
+            task.abort();
+        }
         self.next_epoch();
         let _ = self.settle();
         lock(&self.sockets).close_all();

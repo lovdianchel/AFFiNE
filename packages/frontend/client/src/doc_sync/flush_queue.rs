@@ -257,6 +257,8 @@ impl DocSyncCoordinator {
 
     /// Stop syncing a document whose permission was revoked.
     pub fn on_doc_permission_revoked(&mut self, doc_id: &str) {
+        #[cfg(feature = "cloud-sync")]
+        self.catalog.revoke_doc(doc_id);
         if let Some(entry) = self.entries.get_mut(doc_id) {
             entry.load_in_flight = false;
             entry.load_failed = true;

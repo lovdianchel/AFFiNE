@@ -574,6 +574,7 @@ pub struct AndroidHostState {
     pub composing_start: Option<usize>,
     pub composing_len: usize,
     pub islands: native_islands::AndroidNativeIslandsState,
+    pub network_host_epoch: u64,
 }
 
 impl Default for AndroidHostState {
@@ -599,6 +600,7 @@ impl Default for AndroidHostState {
             composing_start: None,
             composing_len: 0,
             islands: native_islands::AndroidNativeIslandsState::default(),
+            network_host_epoch: affine_mobile::workspace_bridge::begin_mobile_network_host_epoch(),
         }
     }
 }

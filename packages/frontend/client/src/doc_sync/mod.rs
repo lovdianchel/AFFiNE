@@ -228,6 +228,12 @@ impl DocSyncCoordinator {
         self.entries.get(doc_id).is_some_and(|e| e.load_in_flight)
     }
 
+    pub fn has_any_loading_or_in_flight(&self) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.load_in_flight || matches!(e.phase, DocSyncPhase::LoadingRemote { .. }))
+    }
+
     pub fn is_missing_on_server(&self, doc_id: &str) -> bool {
         self.entries
             .get(doc_id)

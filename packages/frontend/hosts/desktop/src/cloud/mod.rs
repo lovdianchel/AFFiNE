@@ -7,6 +7,7 @@
 //! [`NativeCloudConfig::system`] gives the transports and the cipher of the system.
 
 mod authenticated_http;
+mod blob_prefetch;
 pub mod host;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

@@ -284,6 +284,7 @@ char *affine_ios_host_shell_ingest_share(
     size_t blob_len);
 
 bool affine_ios_host_apply_cloud_event(const AffineIosHost *host, const char *json);
+void affine_ios_host_set_network_unmetered(AffineIosHost *host, bool unmetered);
 AffineIosByteBuffer affine_ios_host_take_export(const AffineIosHost *host);
 bool affine_ios_host_export_is_current(const AffineIosHost *host, uint64_t generation);
 // Export outcome: 0 failed, 1 completed, 2 dismissed or handed off.

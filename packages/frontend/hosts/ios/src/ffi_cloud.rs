@@ -652,6 +652,34 @@ pub unsafe extern "C" fn affine_ios_cloud_socket_event(
     send(unsafe { runtime(handle) }, command, now_ms)
 }
 
+/// Update mobile background image prefetch network metering from iOS `NWPathMonitor`.
+///
+/// # Safety
+/// `host` may be null or a live host handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_set_network_unmetered(
+    host: *mut super::ffi::AffineIosHost,
+    unmetered: bool,
+) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    let metering = if unmetered {
+        affine_client::space_sync::NetworkMetering::Unmetered
+    } else {
+        affine_client::space_sync::NetworkMetering::Metered
+    };
+    if affine_mobile::workspace_bridge::set_mobile_network_metering_for_epoch(
+        host.network_host_epoch,
+        metering,
+    ) {
+        host.state.request_frame();
+        if let Some(editor) = host.editor.borrow_mut().as_mut() {
+            editor.request_frame();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{CStr, CString};

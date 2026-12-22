@@ -65,6 +65,12 @@ This crate belongs to the client Cargo workspace rooted at `packages/frontend/Ca
   It checks the local store (batch prewarm when registered) for a missing blob before it asks the server, settles every ready completion in a turn without dropping sibling receipts, and cancels in-flight slots while rejecting late responses on stop or workspace switch.
   `FetchedBlobs` enforces a platform byte-budget LRU (Desktop 128 MiB, Web 64 MiB, Mobile 32 MiB) that pins unpersisted writes, unconfirmed receipts, local upload sources, and active document keys, increments revision on clean eviction without deleting disk blobs, and skips clean-evicted unpinned keys in idle background scans.
   `BlobPersistTracker` tracks generation-scoped two-phase async blob persistence so taken batches stay pinned until the store commits and roll back on failure.
+  Background image prefetch runs as Tier-3 in `BlobSyncQueue` with at most one slot.
+  Foreground loads, large uploads, and Tier-2 downloads preempt Tier-3 at once.
+  `DocBlobRefIndex` tracks `affine:image` keys without re-decoding documents.
+  `LocalBlobCatalog` seeds disk byte totals once and avoids per-tick disk reads.
+  `PrefetchStaging` holds at most 16 MiB and 8 items outside `FetchedBlobs`.
+  Opening a page promotes staged bytes directly, and atomic uploaded-receipt commits drop them.
 
   The session stores the blobs of this device with their upload states.
   It keeps bytes from SQLite, IndexedDB, and the server in `FetchedBlobs`.

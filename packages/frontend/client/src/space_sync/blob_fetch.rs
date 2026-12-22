@@ -38,12 +38,16 @@ pub const MOBILE_FETCHED_BLOB_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 pub struct PendingBlobWriteBatch {
     pub local_blobs: Vec<(String, String, Arc<Vec<u8>>)>,
     pub fetched_blobs: Vec<(String, Arc<Vec<u8>>)>,
+    pub prefetch_blobs: Vec<(String, Arc<Vec<u8>>)>,
     pub receipts: Vec<(String, i64)>,
 }
 
 impl PendingBlobWriteBatch {
     pub fn is_empty(&self) -> bool {
-        self.local_blobs.is_empty() && self.fetched_blobs.is_empty() && self.receipts.is_empty()
+        self.local_blobs.is_empty()
+            && self.fetched_blobs.is_empty()
+            && self.prefetch_blobs.is_empty()
+            && self.receipts.is_empty()
     }
 }
 
@@ -81,7 +85,7 @@ pub struct FetchedBlobs {
     /// Blobs whose download failed repeatedly so editors can show the error state instead of loading.
     pub(crate) failed: BTreeSet<String>,
     /// The blob keys of each open document, at the document revision that they were read at.
-    refs: BTreeMap<String, (u64, BTreeSet<String>)>,
+    pub(super) refs: BTreeMap<String, (u64, BTreeSet<String>)>,
     /// Currently displayed document IDs whose referenced keys are pinned against LRU eviction.
     pinned_docs: BTreeSet<String>,
     /// Currently focused foreground document ID for priority blob downloads.
@@ -89,7 +93,7 @@ pub struct FetchedBlobs {
     /// Explicitly pinned blob keys (for example, visible document images/attachments).
     pinned_keys: BTreeSet<String>,
     /// Clean keys evicted by LRU that remain on disk and must not auto-requeue while unpinned.
-    evicted_clean: BTreeSet<String>,
+    pub(crate) evicted_clean: BTreeSet<String>,
     /// Optional local batch reader attached by native hosts for first-frame prewarm.
     pub(super) batch_reader: Option<Arc<dyn LocalBlobBatchReader>>,
 }
@@ -412,6 +416,7 @@ impl WorkspaceSession {
             || !self.fetched_blobs.in_flight_local_blobs.is_empty()
             || !self.fetched_blobs.unrecorded_receipts.is_empty()
             || !self.fetched_blobs.in_flight_receipts.is_empty()
+            || self.blob_prefetch.staging.has_pending()
     }
 
     /// The blobs that this session read from its store or fetched from the server.
@@ -496,6 +501,7 @@ impl WorkspaceSession {
             return false;
         }
         self.fetched_blobs.failed.remove(key);
+        self.blob_prefetch.state.clear_tombstone(key);
         self.fetched_blobs
             .insert_bytes(key.to_owned(), Arc::new(bytes));
         if from_server {
@@ -520,16 +526,23 @@ impl WorkspaceSession {
     fn refresh_blob_refs(&mut self, visible: Option<&str>) {
         let refs = &mut self.fetched_blobs.refs;
         refs.retain(|doc_id, _| self.open_docs.contains_key(doc_id));
+        let mut updated_images: Vec<(String, Vec<String>)> = Vec::new();
         let mut refresh = |doc_id: &String, page: &PageDocSession| {
             let revision = page.revision();
             if refs.get(doc_id).is_some_and(|(seen, _)| *seen == revision) {
                 return;
             }
-            let keys = page
+            let (keys, image_keys) = page
                 .read_page_snapshot_arc()
-                .map(|snapshot| snapshot_blob_keys(&snapshot))
+                .map(|snapshot| {
+                    (
+                        snapshot_blob_keys(&snapshot),
+                        super::blob_prefetch::snapshot_image_blob_keys(&snapshot),
+                    )
+                })
                 .unwrap_or_default();
             refs.insert(doc_id.clone(), (revision, keys));
+            updated_images.push((doc_id.clone(), image_keys));
         };
         if let Some(id) = visible {
             if let Some((id, page)) = self.open_docs.get_key_value(id) {
@@ -539,6 +552,12 @@ impl WorkspaceSession {
             for (id, page) in &self.open_docs {
                 refresh(id, page);
             }
+        }
+        if !updated_images.is_empty() {
+            for (doc_id, image_keys) in updated_images {
+                self.blob_prefetch.refs.set_doc_refs(&doc_id, image_keys);
+            }
+            self.blob_prefetch.bump_epoch();
         }
     }
 
@@ -550,6 +569,26 @@ impl WorkspaceSession {
     /// keys re-read from local disk on demand.
     pub fn missing_blobs(&mut self, visible: Option<&str>) -> BTreeMap<String, String> {
         self.refresh_blob_refs(visible);
+        // Promote any staged prefetch hits into FetchedBlobs immediately so opening a doc while
+        // its prefetched image is still persisting triggers zero duplicate HTTP downloads.
+        let staged_hits: Vec<String> = {
+            let refs = &self.fetched_blobs.refs;
+            let iter: Box<dyn Iterator<Item = &BTreeSet<String>>> = match visible {
+                Some(id) => Box::new(refs.get(id).map(|(_, ks)| ks).into_iter()),
+                None => Box::new(refs.values().map(|(_, ks)| ks)),
+            };
+            iter.flatten()
+                .filter(|key| {
+                    !self.blobs.contains_key(*key)
+                        && !self.fetched_blobs.bytes.contains_key(*key)
+                        && self.blob_prefetch.staging.contains_key(key)
+                })
+                .cloned()
+                .collect()
+        };
+        for key in staged_hits {
+            let _ = self.promote_staged_prefetch_to_fetched(&key);
+        }
         let refs = &self.fetched_blobs.refs;
         let local = &self.blobs;
         let fetched = &self.fetched_blobs.bytes;
@@ -622,9 +661,9 @@ impl WorkspaceSession {
         fetched.unrecorded_receipts.extend(receipts.iter().cloned());
     }
 
-    /// Take unpersisted local blobs, fetched blobs, and receipts while keeping them protected
-    /// as in-flight until [`Self::confirm_blob_writes`] or [`Self::rollback_blob_writes`].
-    pub fn begin_blob_writes(&mut self) -> PendingBlobWriteBatch {
+    /// Take mandatory unpersisted local blobs, foreground fetched blobs, and receipts without
+    /// draining best-effort [`PrefetchStaging`] (used by Web IndexedDB FIFO writes).
+    pub fn begin_mandatory_blob_writes(&mut self) -> PendingBlobWriteBatch {
         let local_blobs = self.take_unpersisted_local_blobs();
         let fetched_blobs = self.take_unpersisted_fetched_blobs();
         let receipts = self.take_unrecorded_blob_receipts();
@@ -652,18 +691,41 @@ impl WorkspaceSession {
         PendingBlobWriteBatch {
             local_blobs,
             fetched_blobs,
+            prefetch_blobs: Vec::new(),
             receipts,
         }
     }
 
+    /// Take unpersisted local blobs, fetched blobs, and receipts while keeping them protected
+    /// as in-flight until [`Self::confirm_blob_writes`] or [`Self::rollback_blob_writes`].
+    pub fn begin_blob_writes(&mut self) -> PendingBlobWriteBatch {
+        let mut batch = self.begin_mandatory_blob_writes();
+        batch.prefetch_blobs = self.begin_prefetch_blob_persists();
+        batch
+    }
+
     /// Release in-flight protection after an async store (such as IndexedDB) commits `batch`.
     pub fn confirm_blob_writes(&mut self, batch: &PendingBlobWriteBatch) {
-        for (key, _, _) in &batch.local_blobs {
+        for (key, _, bytes) in &batch.local_blobs {
             decrement_count(&mut self.fetched_blobs.in_flight_local_blobs, key);
+            self.blob_prefetch.state.clear_tombstone(key);
+            self.blob_prefetch
+                .catalog
+                .record_present(key.clone(), bytes.len() as u64);
         }
-        for (key, _) in &batch.fetched_blobs {
+        for (key, bytes) in &batch.fetched_blobs {
             decrement_count(&mut self.fetched_blobs.in_flight_persists, key);
+            self.blob_prefetch.state.clear_tombstone(key);
+            self.blob_prefetch
+                .catalog
+                .record_present(key.clone(), bytes.len() as u64);
         }
+        if !batch.local_blobs.is_empty() || !batch.fetched_blobs.is_empty() {
+            self.blob_prefetch.bump_epoch();
+        }
+        self.blob_prefetch
+            .staging
+            .confirm_persists(&batch.prefetch_blobs, &mut self.blob_prefetch.catalog);
         for (key, at) in &batch.receipts {
             remove_in_flight_receipt(&mut self.fetched_blobs.in_flight_receipts, key, *at);
         }
@@ -681,6 +743,7 @@ impl WorkspaceSession {
         for (key, _) in &batch.fetched_blobs {
             decrement_count(&mut self.fetched_blobs.in_flight_persists, key);
         }
+        self.rollback_prefetch_blob_persists(&batch.prefetch_blobs);
         for (key, at) in &batch.receipts {
             remove_in_flight_receipt(&mut self.fetched_blobs.in_flight_receipts, key, *at);
         }

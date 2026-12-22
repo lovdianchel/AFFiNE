@@ -10,6 +10,10 @@
 
 mod awareness;
 mod blob_fetch;
+mod blob_prefetch;
+mod blob_prefetch_session;
+#[cfg(test)]
+mod blob_prefetch_tests;
 mod blob_prewarm;
 mod blob_queue;
 mod blob_queue_pass;
@@ -32,6 +36,14 @@ pub use blob_fetch::{
     DESKTOP_FETCHED_BLOB_BUDGET_BYTES, FetchedBlobs, MOBILE_FETCHED_BLOB_BUDGET_BYTES,
     PendingBlobWriteBatch, WEB_FETCHED_BLOB_BUDGET_BYTES, blobs_to_download, blobs_to_upload,
     snapshot_blob_keys, sniff_blob_mime,
+};
+pub(crate) use blob_prefetch::BlobPrefetchRuntime;
+pub use blob_prefetch::{
+    BlobPrefetchPolicy, BlobPrefetchState, DESKTOP_PREFETCH_DISK_BUDGET_BYTES, DocBlobRefIndex,
+    LocalBlobCatalog, MOBILE_PREFETCH_DISK_BUDGET_BYTES, MOBILE_WEB_RECENT_DOC_LIMIT,
+    NetworkMetering, PREFETCH_SINGLE_IMAGE_MAX_BYTES, PREFETCH_STAGING_MAX_BYTES,
+    PREFETCH_STAGING_MAX_ITEMS, PrefetchScope, PrefetchStaging, WEB_PREFETCH_DISK_BUDGET_BYTES,
+    extract_image_blob_keys_from_updates_v1, snapshot_image_blob_keys,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use blob_prewarm::read_sqlite_blobs_batch_bounded;

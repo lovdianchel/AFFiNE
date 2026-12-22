@@ -64,6 +64,7 @@ pub(crate) struct Replica {
     blobs: BlobSyncQueue,
     blob_persist: BlobPersistTracker,
     pending_blob_uploads: crate::blobs::PendingUploads,
+    prefetch_guards: crate::blobs::WebPrefetchGuards,
 }
 
 /// Makes the blob port of a replica pass.
@@ -239,6 +240,7 @@ impl Replica {
             self.pending_blob_uploads
                 .poll(&io, &self.session, &waker, now);
         }
+        self.prefetch_guards.poll(&io, &self.session, &waker);
         let foreground = docs.first().map(String::as_str);
         let report = self
             .blobs
@@ -251,7 +253,10 @@ impl Replica {
                 now,
             )
             .ok()??;
-        if !report.uploaded.is_empty() || !report.fetched.is_empty() {
+        if !report.uploaded.is_empty()
+            || !report.fetched.is_empty()
+            || !report.prefetched.is_empty()
+        {
             waker.wake();
         }
         report
@@ -622,6 +627,7 @@ impl DesktopCloudHost for WebHost {
                 {
                     let mut session = replica.session.lock().map_err(Replica::lock_error)?;
                     session.set_fetched_blob_budget(WEB_FETCHED_BLOB_BUDGET_BYTES);
+                    crate::blobs::configure_web_prefetch(&mut session);
                     session.bind_document_peer(Box::new(WebPeer::new(
                         peer,
                         control.clone(),
@@ -649,6 +655,7 @@ impl DesktopCloudHost for WebHost {
                         blobs: BlobSyncQueue::new(),
                         blob_persist: BlobPersistTracker::new(1),
                         pending_blob_uploads: Default::default(),
+                        prefetch_guards: Default::default(),
                     },
                 );
                 Ok(replica)

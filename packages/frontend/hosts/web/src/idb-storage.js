@@ -84,6 +84,7 @@ export const V1_CONST_TIMESTAMP = new Date(1893456000000);
  * @property {string[]} docsUpdated
  * @property {string[]} docsDeleted
  * @property {string[]} blobsUpdated
+ * @property {string[]} [blobsPrefetched]
  * @property {string[]} blobsDeleted
  * @property {boolean} watermarksUpdated
  */
@@ -967,6 +968,10 @@ export function createIdbWorkspaceStorage(options) {
         blobsDeleted: ids(data.blobsDeleted),
         watermarksUpdated: data.watermarksUpdated === true,
       };
+      const blobsPrefetched = ids(data.blobsPrefetched);
+      if (blobsPrefetched.length) {
+        changes.blobsPrefetched = blobsPrefetched;
+      }
       for (const listener of changeListeners) {
         try {
           listener(changes);
@@ -993,10 +998,15 @@ export function createIdbWorkspaceStorage(options) {
       blobsDeleted: [...new Set(changes.blobsDeleted ?? [])],
       watermarksUpdated: changes.watermarksUpdated === true,
     };
+    const blobsPrefetched = [...new Set(changes.blobsPrefetched ?? [])];
+    if (blobsPrefetched.length) {
+      message.blobsPrefetched = blobsPrefetched;
+    }
     if (
       !message.docsUpdated.length &&
       !message.docsDeleted.length &&
       !message.blobsUpdated.length &&
+      !blobsPrefetched.length &&
       !message.blobsDeleted.length &&
       !message.watermarksUpdated
     ) {
@@ -1611,28 +1621,36 @@ export function createIdbWorkspaceStorage(options) {
           continue;
         }
         if ('blobKey' in op && 'removed' in op) {
-          tx.objectStore('blobs').delete(op.blobKey);
+          const deletedAt = new Date(now());
+          tx.objectStore('blobs').put({
+            key: op.blobKey,
+            mime: '',
+            size: 0,
+            createdAt: deletedAt,
+            deletedAt,
+          });
           tx.objectStore('blobData').delete(op.blobKey);
           continue;
         }
         if ('blobKey' in op) {
+          const ts = new Date(now());
           tx.objectStore('blobs').put({
             key: op.blobKey,
             mime: op.mime ?? 'application/octet-stream',
             size: op.data.byteLength,
-            createdAt: new Date(now()),
+            createdAt: ts,
             deletedAt: null,
           });
           tx.objectStore('blobData').put({ key: op.blobKey, data: op.data });
           if (op.blobPeer) {
-            const marker = { peer: op.blobPeer, key: op.blobKey };
             if (op.blobSync === 'uploaded') {
               tx.objectStore('blobSync').put({
-                ...marker,
-                uploadedAt: new Date(now()),
+                peer: op.blobPeer,
+                key: op.blobKey,
+                uploadedAt: ts,
               });
             } else {
-              pendingBlobs.push(marker);
+              pendingBlobs.push({ peer: op.blobPeer, key: op.blobKey });
             }
           }
           continue;
@@ -2912,6 +2930,114 @@ export function createIdbWorkspaceStorage(options) {
   }
 
   /**
+   * Lists `[key, size]` for every non-deleted blob using a single-store `'blobs'` readonly
+   * transaction without touching `'blobData'`.
+   *
+   * @returns {Promise<Array<[string, number]>>}
+   */
+  async function listBlobSizes() {
+    const conn = await openIfExists();
+    if (!conn) return [];
+    const tx = conn.transaction('blobs', 'readonly');
+    const [metas] = await Promise.all([
+      requestToPromise(tx.objectStore('blobs').getAll()),
+      transactionDone(tx),
+    ]);
+    /** @type {Array<[string, number]>} */
+    const sizes = [];
+    for (const meta of metas) {
+      if (!meta || meta.deletedAt || typeof meta.key !== 'string') continue;
+      const size = Number(meta.size);
+      sizes.push([meta.key, Number.isFinite(size) && size > 0 ? size : 0]);
+    }
+    return sizes;
+  }
+
+  /**
+   * Best-effort persistence for background-prefetched images. Runs in its own readwrite
+   * transaction completely outside `docWrites` FIFO so quota failures never block mandatory
+   * document edits or mark `storageFailed`. Tombstoned keys are skipped and reported per-key.
+   *
+   * @param {Array<{ key: string, mime?: string, data: Uint8Array }>} blobs
+   * @param {string} peer
+   * @returns {Promise<{ written: string[], skipped: string[], quotaExceeded: boolean }>}
+   */
+  async function writePrefetchedBlobs(blobs, peer) {
+    if (
+      !Array.isArray(blobs) ||
+      !blobs.length ||
+      readonlyMode ||
+      !db ||
+      closed ||
+      !peer
+    ) {
+      return { written: [], skipped: [], quotaExceeded: false };
+    }
+    /** @type {string[]} */
+    const written = [];
+    /** @type {string[]} */
+    const skipped = [];
+    try {
+      const tx = db.transaction(['blobs', 'blobData', 'blobSync'], 'readwrite');
+      const blobsStore = tx.objectStore('blobs');
+      const dataStore = tx.objectStore('blobData');
+      const syncStore = tx.objectStore('blobSync');
+      let requestError;
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = event => {
+          const error = event.target?.error;
+          if (error?.name !== 'AbortError') requestError ??= error;
+        };
+        tx.onabort = () =>
+          reject(
+            requestError ||
+              tx.error ||
+              new Error('IndexedDB prefetch transaction aborted')
+          );
+      });
+      let waiting = blobs.length;
+      for (const item of blobs) {
+        const check = blobsStore.get(item.key);
+        check.onsuccess = () => {
+          if (check.result?.deletedAt) {
+            skipped.push(item.key);
+          } else {
+            const ts = new Date(now());
+            blobsStore.put({
+              key: item.key,
+              mime: item.mime ?? 'application/octet-stream',
+              size: item.data.byteLength,
+              createdAt: ts,
+              deletedAt: null,
+            });
+            dataStore.put({ key: item.key, data: item.data });
+            syncStore.put({
+              peer,
+              key: item.key,
+              uploadedAt: ts,
+            });
+            written.push(item.key);
+          }
+          waiting -= 1;
+          if (!waiting) tx.commit?.();
+        };
+      }
+      await done;
+      if (written.length) {
+        postChanges({ blobsPrefetched: written });
+      }
+      return { written, skipped, quotaExceeded: false };
+    } catch (error) {
+      return {
+        written: [],
+        skipped: [],
+        quotaExceeded: error?.name === 'QuotaExceededError',
+      };
+    }
+  }
+
+  /**
    * Reads the metadata and bytes of each live blob whose upload to `peer`
    * waits for a receipt.
    *
@@ -3118,6 +3244,8 @@ export function createIdbWorkspaceStorage(options) {
     getBlob,
     getAllBlobsRaw,
     getAllBlobRecords,
+    listBlobSizes,
+    writePrefetchedBlobs,
     setBlob,
     deleteBlob,
     getBlobUploadedAt,

@@ -339,6 +339,8 @@ impl WorkspaceSession {
             peer.discard(address);
         }
         self.doc_sync.mark_permanently_deleted(doc_id);
+        #[cfg(feature = "cloud-sync")]
+        self.remove_doc_image_blob_refs(doc_id);
         if self.active_doc_id.as_deref() == Some(doc_id) {
             self.active_doc_id = None;
         }

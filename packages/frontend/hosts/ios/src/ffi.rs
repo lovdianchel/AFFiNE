@@ -25,6 +25,7 @@ pub struct AffineIosHost {
     pub(crate) pdf_provider: Option<super::ffi_s3::AffinePdfProvider>,
     pub(crate) text_provider: Option<super::ffi_text::AffineTextProvider>,
     pub(crate) islands: super::native_islands::IosNativeIslandsState,
+    pub(crate) network_host_epoch: u64,
 }
 
 /// Opaque C-ABI handle matching `typedef struct AffineIosWorkspace AffineIosWorkspace`.
@@ -113,6 +114,7 @@ impl AffineIosHost {
             pdf_provider: None,
             text_provider: None,
             islands: super::native_islands::IosNativeIslandsState::default(),
+            network_host_epoch: affine_mobile::workspace_bridge::begin_mobile_network_host_epoch(),
         }))
     }
 }
@@ -144,7 +146,8 @@ pub unsafe extern "C" fn affine_ios_host_destroy(host: *mut AffineIosHost) {
         return;
     }
     // SAFETY: Caller transfers ownership back to Rust exactly once.
-    let _ = unsafe { Box::from_raw(host) };
+    let boxed = unsafe { Box::from_raw(host) };
+    affine_mobile::workspace_bridge::end_mobile_network_host_epoch(boxed.network_host_epoch);
 }
 
 /// # Safety

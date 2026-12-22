@@ -451,6 +451,36 @@ pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeFinishExport(
     });
 }
 
+/// Update mobile background image prefetch network metering from Android `ConnectivityManager`
+/// and wake the shell host loop when the unmetered state changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_app_affine_pro_host_NativeBridge_nativeSetNetworkUnmetered(
+    _env: JniEnvPtr,
+    _class: JClass,
+    handle: JLong,
+    unmetered: JBoolean,
+) {
+    let metering = if unmetered != 0 {
+        affine_client::space_sync::NetworkMetering::Unmetered
+    } else {
+        affine_client::space_sync::NetworkMetering::Metered
+    };
+    let changed = with_host_mut(handle, |host| {
+        affine_mobile::workspace_bridge::set_mobile_network_metering_for_epoch(
+            host.network_host_epoch,
+            metering,
+        )
+    })
+    .unwrap_or(false);
+    if changed {
+        crate::jni_bridge::Java_app_affine_pro_host_NativeBridge_nativeRequestFrame(
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            handle,
+        );
+    }
+}
+
 /// # Safety
 /// The JVM must provide a valid JNI environment.
 unsafe fn new_jbyte_array(env: JniEnvPtr, bytes: &[u8]) -> crate::jni_interaction::JByteArray {

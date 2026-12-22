@@ -55,6 +55,10 @@ impl SqliteWorkspaceStore {
             }
             for key in head {
                 session.unpersisted_blobs.remove(key);
+                #[cfg(feature = "cloud-sync")]
+                if let Some((_, data)) = session.blobs.get(key) {
+                    session.record_local_blob_present(key.clone(), data.len() as u64);
+                }
             }
             rest = tail;
         }
@@ -77,20 +81,31 @@ impl SqliteWorkspaceStore {
     }
 
     /// Store the blobs that the session fetched from the server as uploaded to `peer`, and
-    /// record the upload receipts of the session. A failed write keeps them for the next flush.
+    /// record the upload receipts of the session in one atomic transaction. A failed write keeps
+    /// them queued/staged for the next flush without losing staging accounting.
     async fn persist_fetched_blobs(
         &self,
         session: &mut WorkspaceSession,
         peer: &str,
     ) -> ClientResult<()> {
         let blobs = session.take_unpersisted_fetched_blobs();
+        let prefetch_blobs = session.begin_prefetch_blob_persists();
         let receipts = session.take_unrecorded_blob_receipts();
-        if blobs.is_empty() && receipts.is_empty() {
+        if blobs.is_empty() && prefetch_blobs.is_empty() && receipts.is_empty() {
             return Ok(());
         }
-        let written = self.write_fetched_blobs(&blobs, &receipts, peer).await;
+        let mut combined = Vec::with_capacity(blobs.len() + prefetch_blobs.len());
+        combined.extend(blobs.iter().cloned());
+        combined.extend(prefetch_blobs.iter().cloned());
+        let written = self.write_fetched_blobs(&combined, &receipts, peer).await;
         if written.is_err() {
             session.requeue_blob_writes(&blobs, &receipts);
+            session.rollback_prefetch_blob_persists(&prefetch_blobs);
+        } else {
+            for (key, bytes) in &blobs {
+                session.record_local_blob_present(key.clone(), bytes.len() as u64);
+            }
+            session.confirm_prefetch_blob_persists(&prefetch_blobs);
         }
         written
     }
@@ -101,30 +116,17 @@ impl SqliteWorkspaceStore {
         receipts: &[(String, i64)],
         peer: &str,
     ) -> ClientResult<()> {
-        if !blobs.is_empty() {
-            let batch = blobs
-                .iter()
-                .map(|(key, data)| SetBlob {
-                    key: key.clone(),
-                    mime: crate::space_sync::sniff_blob_mime(data).to_owned(),
-                    data: data.as_ref().clone(),
-                })
-                .collect();
-            self.storage.set_blobs_batch(batch).await?;
-        }
-        if peer.trim().is_empty() {
-            return Ok(());
-        }
-        // A fetched blob is on the server already, so it never goes up from this store.
-        let uploaded = blobs
+        let batch: Vec<SetBlob> = blobs
             .iter()
-            .map(|(key, _)| (key.as_str(), 0))
-            .chain(receipts.iter().map(|(key, at)| (key.as_str(), *at)));
-        for (key, at_ms) in uploaded {
-            self.storage
-                .set_blob_uploaded_at(peer, key, Some(super::millis_to_naive_utc(at_ms)))
-                .await?;
-        }
+            .map(|(key, data)| SetBlob {
+                key: key.clone(),
+                mime: crate::space_sync::sniff_blob_mime(data).to_owned(),
+                data: data.as_ref().clone(),
+            })
+            .collect();
+        self.storage
+            .set_uploaded_blobs_for_peer_batch(peer, batch, receipts)
+            .await?;
         Ok(())
     }
 

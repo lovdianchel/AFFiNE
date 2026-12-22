@@ -368,6 +368,48 @@ impl SqliteDocStorage {
         Ok(())
     }
 
+    /// Atomically upsert remote-fetched/prefetched blobs and their `uploaded_at` receipts for
+    /// `peer` in a single `BEGIN IMMEDIATE` transaction (including single-item batches).
+    ///
+    /// Rejects an empty `peer` so cloud-fetched blobs are never written without an upload receipt.
+    pub async fn set_uploaded_blobs_for_peer_batch(
+        &self,
+        peer: &str,
+        blobs: Vec<SetBlob>,
+        receipts: &[(String, i64)],
+    ) -> StoreResult<()> {
+        if blobs.is_empty() && receipts.is_empty() {
+            return Ok(());
+        }
+        if peer.trim().is_empty() {
+            return Err(StoreError::InvalidBinary(
+                "cloud blob write requires a non-empty peer".into(),
+            ));
+        }
+        let uploaded_keys: Vec<(String, i64)> = blobs
+            .iter()
+            .map(|b| (b.key.clone(), 0i64))
+            .chain(receipts.iter().cloned())
+            .collect();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !blobs.is_empty() {
+            upsert_blobs_on_conn(&mut tx, blobs).await?;
+        }
+        for (key, at_ms) in uploaded_keys {
+            sqlx::query(
+                "INSERT INTO peer_blob_sync (peer, blob_id, uploaded_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT(peer, blob_id) DO UPDATE SET uploaded_at = $3;",
+            )
+            .bind(peer)
+            .bind(key)
+            .bind(millis_to_naive_utc(at_ms))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Soft-delete or permanently delete a blob using an explicit deterministic timestamp.
     pub async fn delete_blob(&self, key: &str, permanently: bool, now_ms: i64) -> StoreResult<()> {
         if permanently {
@@ -414,6 +456,23 @@ impl SqliteDocStorage {
                 })
             })
             .collect()
+    }
+
+    /// List `(key, byte_size)` for all non-deleted blobs in one pass for initial catalog seeding.
+    pub async fn list_active_blob_sizes(&self) -> StoreResult<Vec<(String, u64)>> {
+        let rows = sqlx::query(
+            "SELECT key, CASE WHEN size > 0 THEN size ELSE 0 END AS byte_len \
+             FROM blobs WHERE deleted_at IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key: String = row.try_get("key")?;
+            let size: i64 = row.try_get("byte_len")?;
+            out.push((key, u64::try_from(size).unwrap_or(0)));
+        }
+        Ok(out)
     }
 
     /// Count non-deleted blobs.
@@ -667,9 +726,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(storage.list_blobs().await.unwrap().len(), 2);
+        let mut active_sizes = storage.list_active_blob_sizes().await.unwrap();
+        active_sizes.sort();
+        assert_eq!(
+            active_sizes,
+            vec![("k1".to_string(), 3), ("k2".to_string(), 2)]
+        );
         storage.delete_blob("k1", false, 1_000).await.unwrap();
         assert!(storage.get_blob("k1").await.unwrap().is_none());
         assert_eq!(storage.list_blobs().await.unwrap().len(), 1);
+        assert_eq!(
+            storage.list_active_blob_sizes().await.unwrap(),
+            vec![("k2".to_string(), 2)]
+        );
         storage.release_blobs().await.unwrap();
 
         let ts = millis_to_naive_utc(5_000);

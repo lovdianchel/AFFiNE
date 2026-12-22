@@ -2,12 +2,14 @@ package app.affine.pro.host
 
 import android.annotation.TargetApi
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -17,6 +19,9 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.net.Uri
 import android.os.Bundle
@@ -244,6 +249,7 @@ object NativeBridge {
   external fun nativeExtractJsonStringField(json: String, field: String): String?
 
   // Cloud runtime (`src/cloud/`, `src/jni_cloud.rs`), driven by `CloudHostBridge`.
+  external fun nativeSetNetworkUnmetered(handle: Long, unmetered: Boolean)
   external fun nativeCloudCreate(filesDir: String, installationId: String, deviceName: String?): Long
   external fun nativeCloudClose(handle: Long)
   external fun nativeCloudDestroy(handle: Long)
@@ -3881,11 +3887,101 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
 
   override fun onStart() {
     super.onStart()
+    registerNetworkMeteringObservers()
     frameLoopActive = true
     scheduleFrameIfNeeded()
   }
 
   private var audioPlaybackBridge: AudioPlaybackBridge? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var restrictBackgroundReceiver: BroadcastReceiver? = null
+  private var connectivityManager: ConnectivityManager? = null
+
+  private fun evaluateAndPushNetworkUnmetered(caps: NetworkCapabilities? = null) {
+    if (nativeHandle == 0L) return
+    val cm = connectivityManager ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+    if (cm == null) {
+      NativeBridge.nativeSetNetworkUnmetered(nativeHandle, false)
+      return
+    }
+    val unmetered = try {
+      val effectiveCaps = caps ?: cm.getNetworkCapabilities(cm.activeNetwork)
+      val hasInternet = effectiveCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+      val isValidated = effectiveCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+      val notMetered = effectiveCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+      val dataSaverOff =
+        cm.restrictBackgroundStatus != ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+      hasInternet && isValidated && notMetered && dataSaverOff
+    } catch (_: SecurityException) {
+      false
+    }
+    NativeBridge.nativeSetNetworkUnmetered(nativeHandle, unmetered)
+  }
+
+  private fun registerNetworkMeteringObservers() {
+    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    connectivityManager = cm
+    var observerFailed = false
+    if (networkCallback == null) {
+      val cb = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          mainHandler.post { evaluateAndPushNetworkUnmetered() }
+        }
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+          mainHandler.post { evaluateAndPushNetworkUnmetered(caps) }
+        }
+        override fun onLost(network: Network) {
+          mainHandler.post { evaluateAndPushNetworkUnmetered() }
+        }
+      }
+      try {
+        cm.registerDefaultNetworkCallback(cb)
+        networkCallback = cb
+      } catch (_: SecurityException) {
+        observerFailed = true
+        if (nativeHandle != 0L) NativeBridge.nativeSetNetworkUnmetered(nativeHandle, false)
+      }
+    }
+    if (restrictBackgroundReceiver == null) {
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+          evaluateAndPushNetworkUnmetered()
+        }
+      }
+      val filter = IntentFilter(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED)
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+          registerReceiver(receiver, filter)
+        }
+        restrictBackgroundReceiver = receiver
+      } catch (_: SecurityException) {
+        observerFailed = true
+        if (nativeHandle != 0L) NativeBridge.nativeSetNetworkUnmetered(nativeHandle, false)
+      }
+    }
+    if (!observerFailed) {
+      evaluateAndPushNetworkUnmetered()
+    }
+  }
+
+  private fun unregisterNetworkMeteringObservers() {
+    networkCallback?.let { cb ->
+      try {
+        connectivityManager?.unregisterNetworkCallback(cb)
+      } catch (_: RuntimeException) {
+      }
+    }
+    networkCallback = null
+    restrictBackgroundReceiver?.let { receiver ->
+      try {
+        unregisterReceiver(receiver)
+      } catch (_: RuntimeException) {
+      }
+    }
+    restrictBackgroundReceiver = null
+  }
 
   private val nativeExport by lazy {
     NativeDocumentExport(this, { generation ->
@@ -3913,6 +4009,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
   }
 
   override fun onStop() {
+    unregisterNetworkMeteringObservers()
     frameLoopActive = false
     audioPlaybackBridge?.pauseActiveForLifecycle()
     mainHandler.removeCallbacks(timerWakeRunnable)
@@ -3985,6 +4082,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
   override fun onDestroy() {
+    unregisterNetworkMeteringObservers()
     audioPlaybackBridge?.close()
     audioPlaybackBridge = null
     bootstrap.onDestroy()

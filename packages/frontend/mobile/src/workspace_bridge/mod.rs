@@ -569,6 +569,11 @@ impl MobileWorkspaceBridge {
 mod blobs;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use blobs::CloudBlobSync;
+#[cfg(not(target_family = "wasm"))]
+pub use blobs::{
+    begin_mobile_network_host_epoch, end_mobile_network_host_epoch, mobile_network_metering,
+    set_mobile_network_metering, set_mobile_network_metering_for_epoch,
+};
 mod collections;
 mod ops;
 mod projection;

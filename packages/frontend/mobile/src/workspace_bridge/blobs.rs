@@ -5,14 +5,21 @@ use affine_client::{
     ClientError, ClientResult, SqliteSyncHost, SqliteWorkspaceStore,
     doc_sync::SyncWake,
     space_sync::{
-        BlobPrewarmBudget, BlobSyncAccess, BlobSyncQueue, LocalBlobBatchOutcome,
-        LocalBlobBatchReader, LocalBlobPrewarmPlan, LocalBlobReader,
-        MOBILE_FETCHED_BLOB_BUDGET_BYTES, read_sqlite_blobs_batch_bounded, sniff_blob_mime,
+        BlobPrefetchPolicy, BlobPrewarmBudget, BlobSyncAccess, BlobSyncQueue,
+        LocalBlobBatchOutcome, LocalBlobBatchReader, LocalBlobPrewarmPlan, LocalBlobReader,
+        MOBILE_FETCHED_BLOB_BUDGET_BYTES, MOBILE_WEB_RECENT_DOC_LIMIT, NetworkMetering,
+        extract_image_blob_keys_from_updates_v1, read_sqlite_blobs_batch_bounded, sniff_blob_mime,
         tick_waker,
     },
 };
 #[cfg(not(target_family = "wasm"))]
-use std::{collections::BTreeSet, future::Future, pin::Pin, task::Waker};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    task::Waker,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -161,6 +168,60 @@ pub(super) struct CloudBlobUploads {
 }
 
 #[cfg(not(target_family = "wasm"))]
+static MOBILE_NETWORK_HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_family = "wasm"))]
+static MOBILE_NETWORK_METERING: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(not(target_family = "wasm"))]
+pub fn begin_mobile_network_host_epoch() -> u64 {
+    let epoch = MOBILE_NETWORK_HOST_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    MOBILE_NETWORK_METERING.store(0, Ordering::Release);
+    epoch
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn end_mobile_network_host_epoch(epoch: u64) {
+    if epoch != 0 && MOBILE_NETWORK_HOST_EPOCH.load(Ordering::Acquire) == epoch {
+        MOBILE_NETWORK_METERING.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn set_mobile_network_metering_for_epoch(epoch: u64, metering: NetworkMetering) -> bool {
+    if epoch == 0 || MOBILE_NETWORK_HOST_EPOCH.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    let code = match metering {
+        NetworkMetering::Unknown => 0,
+        NetworkMetering::Unmetered => 1,
+        NetworkMetering::Metered => 2,
+    };
+    MOBILE_NETWORK_METERING.swap(code, Ordering::AcqRel) != code
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn set_mobile_network_metering(metering: NetworkMetering) {
+    let code = match metering {
+        NetworkMetering::Unknown => 0,
+        NetworkMetering::Unmetered => 1,
+        NetworkMetering::Metered => 2,
+    };
+    MOBILE_NETWORK_METERING.store(code, Ordering::Release);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn mobile_network_metering() -> NetworkMetering {
+    match MOBILE_NETWORK_METERING.load(Ordering::Acquire) {
+        1 => NetworkMetering::Unmetered,
+        2 => NetworkMetering::Metered,
+        _ => NetworkMetering::Unknown,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+type MobileColdScanBatch = (Vec<(String, Vec<String>)>, Vec<String>);
+
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct CloudBlobSync {
     queue: BlobSyncQueue,
     ports: crate::host_sync_bridge::CloudBlobPorts,
@@ -169,6 +230,20 @@ pub(crate) struct CloudBlobSync {
     projected: Option<(String, u64, u64)>,
     prewarmed: Option<(String, u64, u64)>,
     evicted_since_take: bool,
+    last_host_metering: NetworkMetering,
+    prefetch_bootstrap_in_flight: Arc<AtomicBool>,
+    prefetch_bootstrap_abort: Option<Box<dyn FnOnce() + Send>>,
+    prefetch_catalog_ready: Arc<Mutex<Option<Vec<(String, u64)>>>>,
+    prefetch_refs_ready: Arc<Mutex<Option<MobileColdScanBatch>>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CloudBlobSync {
+    fn drop(&mut self) {
+        if let Some(abort) = self.prefetch_bootstrap_abort.take() {
+            abort();
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -194,6 +269,11 @@ impl CloudBlobSync {
             projected: None,
             prewarmed: None,
             evicted_since_take: false,
+            last_host_metering: NetworkMetering::Unknown,
+            prefetch_bootstrap_in_flight: Arc::new(AtomicBool::new(false)),
+            prefetch_bootstrap_abort: None,
+            prefetch_catalog_ready: Arc::new(Mutex::new(None)),
+            prefetch_refs_ready: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -209,6 +289,83 @@ impl CloudBlobSync {
         if session_ref.fetched_blob_budget() > MOBILE_FETCHED_BLOB_BUDGET_BYTES {
             session_ref.set_fetched_blob_budget(MOBILE_FETCHED_BLOB_BUDGET_BYTES);
         }
+        if !session_ref.blob_prefetch_policy().enabled {
+            session_ref.set_blob_prefetch_policy(BlobPrefetchPolicy::mobile());
+        }
+        let host_metering = mobile_network_metering();
+        if host_metering != self.last_host_metering {
+            session_ref.set_network_metering(host_metering);
+            self.last_host_metering = host_metering;
+        }
+        if let Some(sizes) = self
+            .prefetch_catalog_ready
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            session_ref.seed_local_blob_catalog(sizes);
+        }
+        if let Some((refs, missing)) = self
+            .prefetch_refs_ready
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            for (doc_id, keys) in refs {
+                session_ref.seed_cold_doc_image_blob_refs_if_absent(&doc_id, keys);
+            }
+            for doc_id in missing {
+                session_ref.mark_doc_local_missing_checked(&doc_id);
+            }
+        }
+        let needs_catalog = !session_ref.is_local_blob_catalog_seeded();
+        if session_ref.allows_blob_prefetch()
+            && !self.prefetch_bootstrap_in_flight.load(Ordering::Acquire)
+        {
+            let doc_ids = session_ref.unindexed_prefetch_doc_ids(MOBILE_WEB_RECENT_DOC_LIMIT + 32);
+            if (needs_catalog || !doc_ids.is_empty())
+                && self
+                    .prefetch_bootstrap_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let (ws_store, runtime) = self.store.clone_store_and_runtime();
+                let catalog_slot = self.prefetch_catalog_ready.clone();
+                let refs_slot = self.prefetch_refs_ready.clone();
+                let in_flight = self.prefetch_bootstrap_in_flight.clone();
+                let waker = self.waker.clone();
+                let handle = runtime.spawn(async move {
+                    if needs_catalog
+                        && let Ok(sizes) = ws_store.storage().list_active_blob_sizes().await
+                        && let Ok(mut guard) = catalog_slot.lock()
+                    {
+                        *guard = Some(sizes);
+                    }
+                    if !doc_ids.is_empty()
+                        && let Ok(docs) = ws_store.storage().get_docs_readonly_batch(&doc_ids).await
+                    {
+                        let mut extracted = Vec::with_capacity(doc_ids.len());
+                        let mut missing = Vec::new();
+                        for doc_id in doc_ids {
+                            if let Some(record) = docs.get(&doc_id)
+                                && let Some(keys) =
+                                    extract_image_blob_keys_from_updates_v1([record.bin.as_slice()])
+                            {
+                                extracted.push((doc_id, keys));
+                            } else {
+                                missing.push(doc_id);
+                            }
+                        }
+                        if let Ok(mut guard) = refs_slot.lock() {
+                            *guard = Some((extracted, missing));
+                        }
+                    }
+                    in_flight.store(false, Ordering::Release);
+                    waker.wake();
+                });
+                self.prefetch_bootstrap_abort = Some(Box::new(move || handle.abort()));
+            }
+        }
         if let Some(doc) = visible {
             session_ref.set_pinned_blob_docs([doc.to_owned()]);
         } else {
@@ -223,7 +380,11 @@ impl CloudBlobSync {
             &self.waker,
             now_ms,
         )?;
-        Ok(report.is_some_and(|report| !report.uploaded.is_empty() || !report.fetched.is_empty()))
+        Ok(report.is_some_and(|report| {
+            !report.uploaded.is_empty()
+                || !report.fetched.is_empty()
+                || !report.prefetched.is_empty()
+        }))
     }
 
     /// Capture an off-lock prewarm plan for `doc_id`, deduplicated by `(doc_id, doc_rev, fetched_rev)`
@@ -415,14 +576,15 @@ impl MobileWorkspaceBridge {
     /// Store the blob if it is new. The upload queue includes blobs without a peer receipt.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn persist_picked_blob(
-        &self,
+        &mut self,
         host: &affine_client::SqliteSyncHost,
         record: &affine_client::IngestedBlobRecord,
         bytes: Arc<Vec<u8>>,
         peer: &str,
     ) -> ClientResult<bool> {
         let awaiting_removal = self.rejected_picked_blobs.contains(&record.key);
-        host.save_local_with(|runtime, store| {
+        let size = bytes.len() as u64;
+        let created = host.save_local_with(|runtime, store| {
             runtime.block_on(async {
                 if store.storage().has_active_blob(&record.key).await? {
                     return Ok(awaiting_removal);
@@ -436,7 +598,12 @@ impl MobileWorkspaceBridge {
                 store.storage().set_blob_for_peer(peer, blob).await?;
                 Ok(true)
             })
-        })
+        })?;
+        if created {
+            self.session
+                .record_local_blob_present(record.key.clone(), size);
+        }
+        Ok(created)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -463,6 +630,7 @@ impl MobileWorkspaceBridge {
         });
         if discarded.is_ok() {
             self.rejected_picked_blobs.remove(&key);
+            self.session.record_local_blob_deleted(&key);
         } else {
             self.rejected_picked_blobs.insert(key);
         }
@@ -477,9 +645,13 @@ impl MobileWorkspaceBridge {
         // Remove rejected blobs before a sync tick can list uploads.
         while let Some(key) = self.rejected_picked_blobs.first() {
             store.storage().delete_blob(key, true, 0).await?;
-            self.rejected_picked_blobs.pop_first();
+            let removed = self.rejected_picked_blobs.pop_first();
+            if let Some(removed_key) = removed {
+                self.session.record_local_blob_deleted(&removed_key);
+            }
         }
         while let Some((key, blob)) = self.pending_blobs.pop_first() {
+            let size = blob.bytes.len() as u64;
             let set = affine_store::sqlite::SetBlob {
                 key: key.clone(),
                 data: blob.bytes.clone(),
@@ -492,7 +664,8 @@ impl MobileWorkspaceBridge {
             if let Some(uploads) = &mut self.cloud_blob_uploads {
                 uploads.written.insert(key.clone());
             }
-            self.stored_blobs.insert(key);
+            self.stored_blobs.insert(key.clone());
+            self.session.record_local_blob_present(key, size);
         }
         Ok(())
     }
