@@ -51,15 +51,18 @@ impl PageDocSession {
         let new_siblings = graph
             .children(new_parent)
             .ok_or_else(|| DocError::BlockNotFound(new_parent.into()))?;
-        if new_index > new_siblings.len() as u64 || graph.is_descendant(block_id, new_parent) {
+        let same_parent = old_parent == new_parent;
+        if new_index > new_siblings.len() as u64 - u64::from(same_parent)
+            || graph.is_descendant(block_id, new_parent)
+        {
             return Err(DocError::InvalidState("invalid block destination".into()));
         }
         // A clean single-parent graph and a valid source slot exclude a duplicate destination.
         if graph.had_dups(old_parent)
-            || graph.had_dups(new_parent)
+            || (!same_parent && graph.had_dups(new_parent))
             || !self
                 .mounted_page(graph, old_parent)
-                .is_some_and(|root| graph.is_descendant(root, new_parent))
+                .is_some_and(|root| same_parent || graph.is_descendant(root, new_parent))
             || !graph.graph().contains_key(block_id)
         {
             return Ok(None);
@@ -72,10 +75,17 @@ impl PageDocSession {
                 self.adjacent_has_numbered(old_siblings, src.checked_sub(1), src + 1),
                 Ok(false)
             )
-            || !matches!(
-                self.adjacent_has_numbered(new_siblings, dst.checked_sub(1), dst),
-                Ok(false)
-            )
+            || ((!same_parent || dst < src)
+                && !matches!(
+                    self.adjacent_has_numbered(new_siblings, dst.checked_sub(1), dst),
+                    Ok(false)
+                ))
+            || (same_parent
+                && dst > src
+                && !matches!(
+                    self.adjacent_has_numbered(new_siblings, Some(dst), dst + 1),
+                    Ok(false)
+                ))
         {
             return Ok(None);
         }
@@ -94,29 +104,53 @@ impl PageDocSession {
             };
             Ok(Some((block, TypeTarget::Identity(array))))
         };
-        let (Some((_, old_children)), Some((new_parent, new_children))) =
-            (resolve(old_parent)?, resolve(new_parent)?)
-        else {
+        let old = resolve(old_parent)?;
+        let new = if same_parent {
+            old.clone()
+        } else {
+            resolve(new_parent)?
+        };
+        let (Some((_, old_children)), Some((new_block, new_children))) = (old, new) else {
             return Ok(None);
         };
-        let has_len = |target, len: u64| -> DocResult<bool> {
-            Ok(self.session.read_array_at(target, len)?.is_none()
-                && (len == 0 || self.session.read_array_at(target, len - 1)?.is_some()))
-        };
-        if old_children == new_children
+        if (!same_parent && old_children == new_children)
             || !matches!(
                 self.session.read_array_at(&old_children, index)?,
                 Some(SessionReadValue::Any(Any::String(id))) if id == block_id
             )
-            || !has_len(&old_children, old_siblings.len() as u64)?
-            || !has_len(&new_children, new_siblings.len() as u64)?
         {
             return Ok(None);
         }
-        let uncollapse = matches!(
-            self.session.get_map_value(&new_parent, "prop:collapsed")?,
-            Some(SessionReadValue::Any(Any::True))
-        );
+        let uncollapse = if same_parent {
+            let last = old_siblings.len() - 1;
+            if (src != last
+                && !matches!(
+                    self.session.read_array_at(&old_children, last as u64)?,
+                    Some(SessionReadValue::Any(Any::String(id))) if id == old_siblings[last]
+                ))
+                || self
+                    .session
+                    .read_array_at(&old_children, old_siblings.len() as u64)?
+                    .is_some()
+            {
+                return Ok(None);
+            }
+            false
+        } else {
+            let has_len = |target, len: u64| -> DocResult<bool> {
+                Ok(self.session.read_array_at(target, len)?.is_none()
+                    && (len == 0 || self.session.read_array_at(target, len - 1)?.is_some()))
+            };
+            if !has_len(&old_children, old_siblings.len() as u64)?
+                || !has_len(&new_children, new_siblings.len() as u64)?
+            {
+                return Ok(None);
+            }
+            matches!(
+                self.session.get_map_value(&new_block, "prop:collapsed")?,
+                Some(SessionReadValue::Any(Any::True))
+            )
+        };
         let collapse_items = u64::from(uncollapse);
         let state = StateVector::decode_v1(self.encode_state_vector_v1()?)?;
         // Removing one entry can split a span twice. Inserting can split the target once.
@@ -138,7 +172,7 @@ impl PageDocSession {
         Ok(Some(DirectReparent {
             old_children,
             new_children,
-            new_parent,
+            new_parent: new_block,
             index,
             uncollapse,
         }))
@@ -153,19 +187,19 @@ impl PageDocSession {
         now_ms: u64,
         item_limit: u64,
     ) -> DocResult<Option<PageCommit>> {
-        if self.session.tx_depth() != 0 || self.session.client_required() {
+        if self.session.tx_depth() != 0
+            || self.session.client_required()
+            || (old_parent == new_parent
+                && (self.had_raw_inner_mut || self.had_failed_remote_apply))
+        {
             return Ok(None);
         }
         let Some(mut graph) = self.take_clean_topology()? else {
             return Ok(None);
         };
-        let plan = if old_parent == new_parent {
-            Ok(None)
-        } else {
-            self.direct_reparent_plan(
-                &graph, block_id, old_parent, new_parent, new_index, item_limit,
-            )
-        };
+        let plan = self.direct_reparent_plan(
+            &graph, block_id, old_parent, new_parent, new_index, item_limit,
+        );
         let plan = match plan {
             Ok(Some(plan)) => plan,
             other => {
@@ -654,12 +688,11 @@ mod tests {
     }
 
     #[test]
-    fn reparent_numbered_neighbors_same_parent_and_dedent_tail_use_compound_edits() -> DocResult {
+    fn reparent_numbered_neighbors_and_dedent_tail_use_compound_edits() -> DocResult {
         for (id, from, to, slot, parent) in [
             ("move", "note", "dest", 1, None),
             ("move", "note", "dest", 1, Some("note")),
             ("move", "note", "dest", 1, Some("dest")),
-            ("move", "note", "note", 1, None),
         ] {
             let mut page = replica(&imported_seed(false)?, 22)?;
             if let Some(parent) = parent {
@@ -672,7 +705,7 @@ mod tests {
                 for (id, slot) in [("number1", 1), ("number2", 3)] {
                     page.add_block(id, number.clone(), Some(parent), Some(slot), 1)?;
                 }
-            } else if from != to {
+            } else {
                 let block = block_target(id);
                 let session = page.inner_mut();
                 session.begin_tx(SessionTxOrigin::Untracked)?;
@@ -694,6 +727,145 @@ mod tests {
         let graph = page.build_child_graph(true)?;
         assert_eq!(graph.parent_slot("before-child")?, ("note", 1));
         assert_eq!(graph.parent_slot("after-child")?, ("before-child", 0));
+        Ok(())
+    }
+    #[test]
+    fn same_parent_reparent_matches_compound_commit_v1_and_history() -> DocResult {
+        for slot in [0, 1, 2] {
+            let seed = imported_seed(false)?;
+            let mut direct = replica(&seed, 22)?;
+            let mut slow = replica(&seed, 22)?;
+            let initial = direct.export_doc_json()?;
+            let a = direct
+                .reparent_block("move", "note", "note", slot, 10)?
+                .unwrap();
+            let b = slow
+                .structural_edit(10, |page| {
+                    page.reparent_block("move", "note", "note", slot, 10)
+                        .map(drop)
+                })?
+                .unwrap();
+            assert_eq!(a.update, b.update, "slot {slot}");
+            assert_eq!(a.changed, b.changed, "slot {slot}");
+            assert!(!direct.has_validation_shadow());
+            let from_live = direct.build_child_graph(true)?;
+            assert_eq!(from_live.parent_slot("move")?, ("note", slot));
+            assert_eq!(direct.clean_topology.borrow().as_ref(), Some(&from_live));
+            let moved = direct.export_doc_json()?;
+            assert_eq!(moved, slow.export_doc_json()?);
+            assert_eq!(direct.encode_update_v1()?, slow.encode_update_v1()?);
+            assert_eq!(direct.undo()?.unwrap().update, slow.undo()?.unwrap().update);
+            assert_eq!(direct.encode_update_v1()?, slow.encode_update_v1()?);
+            assert_eq!(direct.export_doc_json()?, initial);
+            assert_eq!(direct.redo()?.unwrap().update, slow.redo()?.unwrap().update);
+            assert_eq!(direct.encode_update_v1()?, slow.encode_update_v1()?);
+            assert_eq!(direct.export_doc_json()?, moved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_parent_reparent_checks_numbered_gaps_in_both_directions() -> DocResult {
+        for (slot, numbered_slots, id) in [
+            (0, [0, 4], "move"),
+            (1, [0, 3], "move"),
+            (3, [0, 4], "move"),
+            (0, [0, 4], "number0"),
+        ] {
+            let mut seed = imported_seed(false)?;
+            for (i, index) in numbered_slots.into_iter().enumerate() {
+                seed.add_block(
+                    format!("number{i}"),
+                    BlockSpec::List {
+                        list_type: ListType::Numbered,
+                        text: "".into(),
+                        checked: false,
+                        order: Some(1),
+                    },
+                    Some("note"),
+                    Some(index),
+                    1,
+                )?;
+            }
+            let mut page = replica(&seed, 22)?;
+            assert!(page.has_clean_single_parent_topology()?);
+            let before = page.encode_update_v1()?;
+            assert!(
+                page.try_reparent_direct_with_limit(id, "note", "note", slot, 10, u64::MAX)?
+                    .is_none()
+            );
+            assert_eq!(page.encode_update_v1()?, before);
+            assert!(page.clean_topology.borrow().is_some());
+            assert!(page.reparent_block(id, "note", "note", slot, 10)?.is_some());
+            assert!(page.has_validation_shadow());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_parent_reparent_preflight_keeps_topology_on_rejection() -> DocResult {
+        use y_octo::{CrdtWriter, RawEncoder};
+
+        let mut page = replica(&imported_seed(false)?, 22)?;
+        assert!(page.has_clean_single_parent_topology()?);
+        let before = page.encode_update_v1()?;
+        assert!(page.reparent_block("move", "note", "note", 3, 10).is_err());
+        let state = StateVector::decode_v1(page.encode_state_vector_v1()?)?;
+        let sum: u64 = state.iter().map(|(_, clock)| *clock).sum();
+        assert!(
+            page.try_reparent_direct_with_limit("move", "note", "note", 2, 10, sum + 3)?
+                .is_none()
+        );
+        assert_eq!(page.encode_update_v1()?, before);
+        assert!(!page.can_undo());
+        assert!(page.clean_topology.borrow().is_some());
+        assert!(
+            page.try_reparent_direct_with_limit("move", "note", "note", 2, 10, sum + 4)?
+                .flatten()
+                .is_some()
+        );
+        assert!(page.clean_topology.borrow().is_some());
+
+        let mut page = replica(&imported_seed(false)?, 22)?;
+        let _ = page.inner_mut();
+        assert!(page.has_clean_single_parent_topology()?);
+        let before = page.encode_update_v1()?;
+        assert!(
+            page.try_reparent_direct_with_limit("move", "note", "note", 2, 10, u64::MAX)?
+                .is_none()
+        );
+        assert_eq!(page.encode_update_v1()?, before);
+        assert!(page.clean_topology.borrow().is_some());
+
+        let mut seed = imported_seed(false)?;
+        seed.add_block("foreign", paragraph(), None, None, 1)?;
+        let children = children_target("note");
+        let left = seed
+            .session
+            .create_relative_position(&children, 2, 0)?
+            .item
+            .unwrap();
+        let mut update = RawEncoder::default();
+        for word in [1, 1, 99, 0] {
+            update.write_var_u64(word)?;
+        }
+        // Insert one string item in the array. Its clock spans multiple slots.
+        update.write_info(0x84)?;
+        update.write_item_id(&left)?;
+        update.write_var_string("foreign")?;
+        update.write_var_u64(0)?;
+        seed.apply_remote_update_v1(&update.into_inner())?;
+        let mut page = replica(&seed, 22)?;
+        assert!(page.has_clean_single_parent_topology()?);
+        assert_eq!(page.session.read_array(&children)?.len(), 4);
+        assert!(page.session.read_array_at(&children, 4)?.is_some());
+        let before = page.encode_update_v1()?;
+        assert!(
+            page.try_reparent_direct_with_limit("dest", "note", "note", 1, 10, u64::MAX)?
+                .is_none()
+        );
+        assert_eq!(page.encode_update_v1()?, before);
+        assert!(page.clean_topology.borrow().is_some());
         Ok(())
     }
 }

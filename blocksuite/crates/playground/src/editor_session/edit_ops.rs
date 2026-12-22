@@ -450,6 +450,7 @@ impl PlaygroundView {
             return Ok(true);
         }
 
+        drop(snapshot);
         let page = self.page_mut()?;
         let before = if preserve_sel || strip.is_some() {
             saved_sel.as_ref().and_then(|s| s.snapshot(page).ok())
@@ -457,32 +458,44 @@ impl PlaygroundView {
             None
         };
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, |page| {
-            if let Some((bid, s, len)) = strip {
-                page.remove_text(bid, "prop:text", s, len, now)?;
-            }
-            if !noop {
-                if up {
-                    for (offset, (_, id)) in indices.iter().enumerate() {
-                        page.reparent_block(
-                            id,
-                            &parent_id,
-                            &parent_id,
-                            (target_insert_slot + offset) as u64,
-                            now,
-                        )?;
-                    }
-                } else {
-                    // Moving downward: insert each block in reverse order right before `target_insert_slot`
-                    // (shifted by 1 because removing `pos < target_insert_slot` pulls the target left by 1).
-                    for (offset, (_, id)) in indices.iter().rev().enumerate() {
-                        let dest = target_insert_slot.saturating_sub(1 + offset);
-                        page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?;
+        let commit = if let [(_, id)] = indices.as_slice()
+            && strip.is_none()
+            && !noop
+        {
+            let dest = if up {
+                target_insert_slot
+            } else {
+                target_insert_slot.saturating_sub(1)
+            };
+            page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?
+        } else {
+            page.structural_edit(now, |page| {
+                if let Some((bid, s, len)) = strip {
+                    page.remove_text(bid, "prop:text", s, len, now)?;
+                }
+                if !noop {
+                    if up {
+                        for (offset, (_, id)) in indices.iter().enumerate() {
+                            page.reparent_block(
+                                id,
+                                &parent_id,
+                                &parent_id,
+                                (target_insert_slot + offset) as u64,
+                                now,
+                            )?;
+                        }
+                    } else {
+                        // Moving downward: insert each block in reverse order right before `target_insert_slot`
+                        // (shifted by 1 because removing `pos < target_insert_slot` pulls the target left by 1).
+                        for (offset, (_, id)) in indices.iter().rev().enumerate() {
+                            let dest = target_insert_slot.saturating_sub(1 + offset);
+                            page.reparent_block(id, &parent_id, &parent_id, dest as u64, now)?;
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?
+        };
         if commit.is_some()
             && let Some(before) = before
         {
@@ -532,6 +545,134 @@ mod tests {
     thread_local! {
         pub(super) static AXIS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static AXIS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn shortcut_reorders_one_block_in_place_and_undoes_multi_block_and_text_strip_edits() {
+        let session = crate::tests::open(900, 600, crate::PlaygroundOptions::default());
+        let mut state = DocState::new("shortcut-reorder", 17).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 0)
+            .unwrap();
+        let mut seed =
+            blocksuite_playground_doc::session::PageDocSession::new(HOME_PAGE_ID, 18).unwrap();
+        seed.untracked_edit(|page| {
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Page".into(),
+                },
+                None,
+                None,
+                0,
+            )?;
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                0,
+            )?;
+            for id in ["a", "b", "c"] {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Text".into(),
+                    },
+                    Some("note"),
+                    None,
+                    0,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        state
+            .workspace
+            .page_mut(HOME_PAGE_ID)
+            .unwrap()
+            .apply_remote_update_v1(&seed.encode_update_v1().unwrap())
+            .unwrap();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, w, cx| {
+                    view.set_document(state, cx);
+                    let selection = DocumentSelection::caret(DocPoint::new("b", 1));
+                    view.select_document_range(selection.clone(), w, cx);
+                    let children = |view: &PlaygroundView| {
+                        view.page_snapshot()
+                            .unwrap()
+                            .block("note")
+                            .unwrap()
+                            .children
+                            .iter()
+                            .map(|child| child.id.clone())
+                            .collect::<Vec<_>>()
+                    };
+                    for (up, expected) in [(true, ["b", "a", "c"]), (false, ["a", "c", "b"])] {
+                        let ptr = std::sync::Arc::as_ptr(&view.shared_page_snapshot().unwrap());
+                        assert!(view.move_block_by_shortcut(up, w, cx).unwrap());
+                        assert_eq!(
+                            std::sync::Arc::as_ptr(&view.shared_page_snapshot().unwrap()),
+                            ptr
+                        );
+                        assert!(!view.page().unwrap().has_validation_shadow());
+                        assert_eq!(children(view), expected);
+                        assert_eq!(view.document_selection(), Some(&selection));
+                        view.history(false, w, cx).unwrap();
+                        assert_eq!(children(view), ["a", "b", "c"]);
+                        assert_eq!(view.document_selection(), Some(&selection));
+                        view.history(true, w, cx).unwrap();
+                        assert_eq!(children(view), expected);
+                        view.history(false, w, cx).unwrap();
+                    }
+                    assert!(
+                        view.move_blocks_by_ids_with_strip(
+                            &["b".into(), "c".into()],
+                            false,
+                            true,
+                            None,
+                            w,
+                            cx,
+                        )
+                        .unwrap()
+                    );
+                    assert!(view.page().unwrap().has_validation_shadow());
+                    assert_eq!(children(view), ["b", "c", "a"]);
+                    view.history(false, w, cx).unwrap();
+                    assert_eq!(children(view), ["a", "b", "c"]);
+
+                    assert!(
+                        view.move_blocks_by_ids_with_strip(
+                            &["b".into()],
+                            true,
+                            true,
+                            Some(("b", 0, 1)),
+                            w,
+                            cx,
+                        )
+                        .unwrap()
+                    );
+                    assert!(view.page().unwrap().has_validation_shadow());
+                    assert_eq!(children(view), ["b", "a", "c"]);
+                    let text = |view: &PlaygroundView| {
+                        view.page()
+                            .unwrap()
+                            .read_editable_text("b")
+                            .unwrap()
+                            .0
+                            .plain
+                    };
+                    assert_eq!(text(view), "ext");
+                    view.history(false, w, cx).unwrap();
+                    assert_eq!(children(view), ["a", "b", "c"]);
+                    assert_eq!(text(view), "Text");
+                })
+                .unwrap();
+        });
     }
 
     fn key_event(key: &str, modifiers: Modifiers) -> KeyDownEvent {

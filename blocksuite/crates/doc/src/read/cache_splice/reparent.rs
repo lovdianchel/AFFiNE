@@ -1,4 +1,4 @@
-//! Move one leaf in a warm snapshot after a direct indent or outdent.
+//! Move one leaf in a warm snapshot after a direct reparent.
 
 use std::sync::Arc;
 
@@ -40,11 +40,11 @@ fn matches_reparent_commit(
             return false;
         };
         match path.segments.as_slice() {
-            [Key(id), Key(field)] if id == old_parent_id && field == "sys:children" => {
-                old_changed = true;
-            }
-            [Key(id), Key(field)] if id == new_parent_id && field == "sys:children" => {
-                new_changed = true;
+            [Key(id), Key(field)]
+                if field == "sys:children" && (id == old_parent_id || id == new_parent_id) =>
+            {
+                old_changed |= id == old_parent_id;
+                new_changed |= id == new_parent_id;
             }
             _ => return false,
         }
@@ -181,19 +181,28 @@ impl SnapshotReadCache {
             return None;
         }
         let old_path = self.assembled_paths.get(old_parent_id)?;
-        let new_path = self.assembled_paths.get(new_parent_id)?;
+        let same_parent = old_parent_id == new_parent_id;
+        let new_path = if same_parent {
+            old_path
+        } else {
+            self.assembled_paths.get(new_parent_id)?
+        };
         if new_path.depth() >= MAX_BLOCK_DEPTH {
             return None;
         }
         let old_parent = resolve_node_ref(snap, old_path)?;
-        let new_parent = resolve_node_ref(snap, new_path)?;
+        let new_parent = if same_parent {
+            old_parent
+        } else {
+            resolve_node_ref(snap, new_path)?
+        };
         let moved = old_parent.children.get(old_slot)?;
         let moved_leaf = self.leaves.get(moved_id)?;
         if old_parent.id != *old_parent_id
             || new_parent.id != *new_parent_id
             || moved.id != *moved_id
             || !same_children(old_parent, self.leaves.get(old_parent_id)?)
-            || !same_children(new_parent, self.leaves.get(new_parent_id)?)
+            || (!same_parent && !same_children(new_parent, self.leaves.get(new_parent_id)?))
             || !moved.children.is_empty()
             || !same_children(moved, moved_leaf)
             || !(is_body_parent(moved)
@@ -201,6 +210,59 @@ impl SnapshotReadCache {
             || self.assembled_paths.get(moved_id)?.child_slot_of(old_path) != Some(old_slot)
         {
             return None;
+        }
+
+        if same_parent {
+            let siblings = &old_parent.children;
+            if new_slot >= siblings.len()
+                || under_collapsed_heading(&siblings[..old_slot])
+                || under_collapsed_heading(&siblings[..new_slot + usize::from(new_slot > old_slot)])
+            {
+                return None;
+            }
+            visible_body_path(snap, old_path)?;
+            let (prev, next) = match new_slot.cmp(&old_slot) {
+                std::cmp::Ordering::Less => (new_slot.checked_sub(1), new_slot),
+                std::cmp::Ordering::Greater => (Some(new_slot), new_slot + 1),
+                std::cmp::Ordering::Equal => (None, siblings.len()),
+            };
+            if [
+                old_slot.checked_sub(1).and_then(|slot| siblings.get(slot)),
+                siblings.get(old_slot + 1),
+                prev.and_then(|slot| siblings.get(slot)),
+                siblings.get(next),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|node| is_numbered_list(&node.content))
+            {
+                return None;
+            }
+
+            if old_slot != new_slot {
+                let depth = old_path.depth();
+                let parent = resolve_node_mut(snap, old_path)?;
+                let children = &mut self.leaves.get_mut(old_parent_id)?.children;
+                let moved_id = children.remove(old_slot);
+                children.insert(new_slot, moved_id);
+                let moved = parent.children.remove(old_slot);
+                parent.children.insert(new_slot, moved);
+
+                let lo = old_slot.min(new_slot);
+                let hi = old_slot.max(new_slot);
+                shift_trailing_sibling_paths(
+                    &parent.children[lo..=hi],
+                    lo,
+                    depth,
+                    &mut self.assembled_paths,
+                );
+            }
+            snap.lookup.reset_index();
+            #[cfg(test)]
+            {
+                self.reparent_splice_hits += 1;
+            }
+            return Some(());
         }
 
         // In either move the inner parent precedes the outer slot. Its path stays valid.
@@ -445,6 +507,111 @@ mod tests {
             let after = cold_parity(&page, case)?;
             assert_hits(&page, 0);
             assert_ne!(*after, old_snapshot, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_parent_reorders_keep_snapshot_and_shift_nested_paths() -> DocResult {
+        let mut page = seed_multi_note_page(9_994)?;
+        let before = page.read_page_snapshot_arc()?;
+        let ptr = Arc::as_ptr(&before);
+        drop(before);
+
+        for (step, slot) in [100, 9_995, 9_995].into_iter().enumerate() {
+            assert!(
+                page.reparent_block("p-last", "note", "note", slot, 100 + step as u64)?
+                    .is_some()
+            );
+            assert!(page.snapshot_cache_mut().has_pending_topology_patch());
+            let after = cold_parity(&page, "same-parent reorder")?;
+            assert_eq!(Arc::as_ptr(&after), ptr);
+            assert_eq!(
+                after.block("note").unwrap().children[slot as usize].id,
+                "p-last"
+            );
+            assert_eq!(after.block("sub-grandchild").unwrap().id, "sub-grandchild");
+            assert_hits(&page, step + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_parent_reorders_rebuild_for_collapsed_headings_numbering_and_shared_snapshots()
+    -> DocResult {
+        for case in [
+            "hidden destination up",
+            "hidden destination down",
+            "numbered right",
+            "shared",
+        ] {
+            let mut page = seed_multi_note_page(2)?;
+            let mut add_heading = |id: &str, slot, collapsed| -> DocResult {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::H1,
+                        text: id.into(),
+                    },
+                    Some("note"),
+                    Some(slot),
+                    3,
+                )?;
+                if collapsed {
+                    set_true(&mut page, id, "prop:collapsed")?;
+                }
+                Ok(())
+            };
+            let (moved, src, dst) = match case {
+                "hidden destination up" => {
+                    add_heading("closed", 0, true)?;
+                    add_heading("open", 2, false)?;
+                    ("p1", 3, 1)
+                }
+                "hidden destination down" => {
+                    add_heading("closed", 1, true)?;
+                    ("p0", 0, 1)
+                }
+                "numbered right" => {
+                    numbered(&mut page, "note", Some(3))?;
+                    ("p0", 0, 2)
+                }
+                "shared" => ("p1", 1, 0),
+                _ => unreachable!(),
+            };
+            let before = page.read_page_snapshot_arc()?;
+            let held = (case == "shared").then(|| Arc::clone(&before));
+            let ptr = Arc::as_ptr(&before);
+            drop(before);
+            if case == "numbered right" {
+                let hint = super::DirectTopologyHint::Reparent {
+                    old_parent_id: "note".into(),
+                    new_parent_id: "note".into(),
+                    moved_id: moved.into(),
+                    old_slot: src,
+                    new_slot: dst,
+                };
+                assert!(
+                    page.snapshot_cache_mut()
+                        .splice_reparent(&page, &hint)
+                        .is_none()
+                );
+            }
+            assert!(
+                page.reparent_block(moved, "note", "note", dst as u64, 100)?
+                    .is_some()
+            );
+            assert_eq!(
+                page.snapshot_cache_mut().has_pending_topology_patch(),
+                case != "numbered right",
+            );
+            let after = cold_parity(&page, case)?;
+            assert_eq!(after.block("note").unwrap().children[dst].id, moved);
+            assert_hits(&page, 0);
+            if let Some(held) = held {
+                assert_ne!(Arc::as_ptr(&after), ptr);
+                assert_eq!(held.block("note").unwrap().children[src].id, moved);
+            }
         }
         Ok(())
     }

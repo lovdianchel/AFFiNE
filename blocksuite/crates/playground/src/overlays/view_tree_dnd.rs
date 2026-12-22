@@ -239,8 +239,8 @@ impl PlaygroundView {
         }
     }
 
-    /// Reorder a multi-block selection into `parent_id` before `insert_index` in one atomic
-    /// `structural_edit` undo step, preserving the multi-block selection afterward.
+    /// Reorder blocks into `parent_id` before `insert_index` in one undo step.
+    /// Preserve the multi-block selection.
     pub(super) fn run_reorder_many(
         &mut self,
         parent_id: &str,
@@ -268,17 +268,16 @@ impl PlaygroundView {
             .block(parent_id)
             .ok_or_else(|| DocError::BlockNotFound(parent_id.to_string()))?;
         // Anchor sibling: first non-dragged child at or after `insert_index`.
-        let anchor_sibling_id: Option<String> = parent_node
+        let anchor = parent_node
             .children
-            .get(insert_index..)
-            .and_then(|tail| tail.iter().find(|c| !dragged_set.contains(c.id.as_str())))
-            .map(|c| c.id.clone());
-        let initial_children: Vec<String> =
-            parent_node.children.iter().map(|c| c.id.clone()).collect();
-        let mut old_parents: Vec<(String, String)> = Vec::with_capacity(child_ids.len());
+            .iter()
+            .enumerate()
+            .skip(insert_index)
+            .find(|(_, child)| !dragged_set.contains(child.id.as_str()));
+        let mut old_parents = Vec::with_capacity(child_ids.len());
         for cid in &child_ids {
-            if let Some((old_parent, _)) = find_parent(root, cid) {
-                old_parents.push((cid.clone(), old_parent.id.clone()));
+            if let Some((old_parent, slot)) = find_parent(root, cid) {
+                old_parents.push((cid.clone(), old_parent.id.clone(), slot));
             }
         }
         // If dropping into a sibling slot covered by one or more collapsed ancestor headings,
@@ -293,46 +292,78 @@ impl PlaygroundView {
             first_dragged_level,
             |id| dragged_set.contains(id),
         );
+        let direct = if child_ids.len() == 1
+            && headings_to_expand.is_empty()
+            && let [(cid, old_parent_id, cur_idx)] = old_parents.as_slice()
+        {
+            let raw_target = anchor.map_or(parent_node.children.len(), |(slot, _)| slot);
+            let same_parent = old_parent_id == parent_id;
+            let new_idx = raw_target - usize::from(same_parent && *cur_idx < raw_target);
+            let cur_idx_matches = parent_node
+                .children
+                .get(*cur_idx)
+                .is_some_and(|c| c.id == *cid);
+            (!same_parent || (cur_idx_matches && *cur_idx != new_idx)).then_some((
+                cid,
+                old_parent_id,
+                new_idx,
+            ))
+        } else {
+            None
+        };
+        let initial_children: Vec<String> = if direct.is_none() {
+            parent_node.children.iter().map(|c| c.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let anchor_sibling_id = anchor
+            .filter(|_| direct.is_none())
+            .map(|(_, child)| child.id.clone());
+        drop(snapshot);
         let before = self.selection_snapshot();
         let now = self.now_ms(cx) as u64;
         let page = self.page_mut()?;
         page.stop_capturing()?;
-        let commit = page.structural_edit(now, move |page| {
-            let mut live_children = initial_children.clone();
-            for (cid, old_parent_id) in &old_parents {
-                let raw_target = anchor_sibling_id
-                    .as_deref()
-                    .and_then(|aid| live_children.iter().position(|id| id == aid))
-                    .unwrap_or(live_children.len());
-                if old_parent_id == parent_id {
-                    let Some(cur_idx) = live_children.iter().position(|id| id == cid) else {
-                        continue;
-                    };
-                    let new_idx = if cur_idx < raw_target {
-                        raw_target - 1
+        let commit = if let Some((cid, old_parent_id, new_idx)) = direct {
+            page.reparent_block(cid, old_parent_id, parent_id, new_idx as u64, now)?
+        } else {
+            page.structural_edit(now, move |page| {
+                let mut live_children = initial_children.clone();
+                for (cid, old_parent_id, _) in &old_parents {
+                    let raw_target = anchor_sibling_id
+                        .as_deref()
+                        .and_then(|aid| live_children.iter().position(|id| id == aid))
+                        .unwrap_or(live_children.len());
+                    if old_parent_id == parent_id {
+                        let Some(cur_idx) = live_children.iter().position(|id| id == cid) else {
+                            continue;
+                        };
+                        let new_idx = if cur_idx < raw_target {
+                            raw_target - 1
+                        } else {
+                            raw_target
+                        };
+                        if cur_idx != new_idx {
+                            page.reparent_block(cid, parent_id, parent_id, new_idx as u64, now)?;
+                            let moved = live_children.remove(cur_idx);
+                            live_children.insert(new_idx, moved);
+                        }
                     } else {
-                        raw_target
-                    };
-                    if cur_idx != new_idx {
-                        page.reparent_block(cid, parent_id, parent_id, new_idx as u64, now)?;
-                        let moved = live_children.remove(cur_idx);
-                        live_children.insert(new_idx, moved);
+                        page.reparent_block(cid, old_parent_id, parent_id, raw_target as u64, now)?;
+                        live_children.insert(raw_target, cid.clone());
                     }
-                } else {
-                    page.reparent_block(cid, old_parent_id, parent_id, raw_target as u64, now)?;
-                    live_children.insert(raw_target, cid.clone());
                 }
-            }
-            for hid in &headings_to_expand {
-                page.set_block_prop(
-                    hid,
-                    "prop:collapsed",
-                    y_octo::SessionValue::Any(y_octo::Any::False),
-                    now,
-                )?;
-            }
-            Ok(())
-        })?;
+                for hid in &headings_to_expand {
+                    page.set_block_prop(
+                        hid,
+                        "prop:collapsed",
+                        y_octo::SessionValue::Any(y_octo::Any::False),
+                        now,
+                    )?;
+                }
+                Ok(())
+            })?
+        };
         if commit.is_some()
             && let Some(before) = before
         {
@@ -357,5 +388,102 @@ impl PlaygroundView {
         window.notify_text_selection_changed(&self.editor_focus);
         cx.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use blocksuite_playground_doc::session::HistoryGroupId;
+
+    use super::*;
+    use crate::{DocState, HOME_PAGE_ID, PlaygroundOptions, tests::open};
+
+    #[test]
+    fn single_block_drag_reuses_snapshot_and_noop_closes_history_without_commit() {
+        let session = open(900, 600, PlaygroundOptions::default());
+        let mut state = DocState::new("drag-reorder", 17).unwrap();
+        state
+            .workspace
+            .create_page(HOME_PAGE_ID, "Page", 0)
+            .unwrap();
+        let mut seed =
+            blocksuite_playground_doc::session::PageDocSession::new(HOME_PAGE_ID, 18).unwrap();
+        seed.untracked_edit(|page| {
+            page.add_block(
+                "root",
+                BlockSpec::Page {
+                    title: "Page".into(),
+                },
+                None,
+                None,
+                0,
+            )?;
+            page.add_block(
+                "note",
+                BlockSpec::Note { xywh: None },
+                Some("root"),
+                None,
+                0,
+            )?;
+            for id in ["a", "b", "c"] {
+                page.add_block(
+                    id,
+                    BlockSpec::Paragraph {
+                        paragraph_type: ParagraphType::Text,
+                        text: "Text".into(),
+                    },
+                    Some("note"),
+                    None,
+                    0,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        state
+            .workspace
+            .page_mut(HOME_PAGE_ID)
+            .unwrap()
+            .apply_remote_update_v1(&seed.encode_update_v1().unwrap())
+            .unwrap();
+        session.app.update(|cx| {
+            session
+                .window
+                .update(cx, |view, w, cx| {
+                    view.set_document(state, cx);
+                    let ptr = Arc::as_ptr(&view.shared_page_snapshot().unwrap());
+                    assert!(!view.page().unwrap().has_validation_shadow());
+                    view.run_reorder_many("note", vec!["b".into()], 3, w, cx)
+                        .unwrap();
+                    assert!(!view.page().unwrap().has_validation_shadow());
+                    let snapshot = view.shared_page_snapshot().unwrap();
+                    assert_eq!(Arc::as_ptr(&snapshot), ptr);
+                    assert_eq!(snapshot.block("note").unwrap().children[2].id, "b");
+                    drop(snapshot);
+
+                    let group = HistoryGroupId::next();
+                    let page = view.page_mut().unwrap();
+                    page.structural_edit_checked(
+                        0,
+                        Some(group),
+                        |page| page.insert_text("b", "prop:text", 4, "!", 0).map(drop),
+                        |_, _| Ok(()),
+                    )
+                    .unwrap();
+                    assert!(page.is_history_group_open(group));
+                    let bytes = page.encode_update_v1().unwrap();
+                    let commits = page.local_commits();
+                    view.refresh_document();
+                    view.run_reorder_many("note", vec!["b".into()], 3, w, cx)
+                        .unwrap();
+                    let page = view.page().unwrap();
+                    assert!(!page.is_history_group_open(group));
+                    assert_eq!(page.local_commits(), commits);
+                    assert_eq!(page.encode_update_v1().unwrap(), bytes);
+                })
+                .unwrap();
+        });
     }
 }
